@@ -32,9 +32,6 @@ type Server struct {
 	loginFlows map[string]*loginFlow
 	warmOnce   sync.Once
 	quotaOnce  sync.Once
-	// consecutive-1005 strikes per "accountID:model" — two against a stale
-	// quota snapshot bench the account until the period resets
-	quota1005 map[string]int
 	// session affinity: model → the account serving it until that account
 	// dies (quota/flag/cooling) — per-request rotation presented the origin
 	// a farm (dozens of identities alternating through one line)
@@ -70,7 +67,6 @@ func NewServer(cfg config.Config) (*Server, error) {
 	s := &Server{
 		cfg:         cfg,
 		store:       st,
-		quota1005:   map[string]int{},
 		stickyAcc:   map[string]int64{},
 		accLine:     map[string]*url.URL{},
 		hotLine:     map[string]time.Time{},
@@ -378,38 +374,20 @@ func (s *Server) markQuotaDead(cur *store.Account, model string) {
 	if cur == nil {
 		return
 	}
+	// the stored snapshot is stale (the monitor is often off, warm does not
+	// refresh live accounts). A 1005 for this model is the fresh signal —
+	// bench it now, then one billing pull confirms or lifts the mark.
 	mkey := upstream.Norm(model)
-	ents := entitlementsOf(*cur)
-	frac, ok := upstream.FracFromEntitlements(ents, model)
-	if !ok || frac <= 0 {
-		until := upstream.DeadUntilUnix(ents, model)
-		s.store.MarkDead(cur.ID, mkey, until)
-		log.Printf("[pool] exhausted %s model=%s until %d", maskJWT(cur.JWT), model, until)
-		return
-	}
-	// the snapshot claims quota remains, but the origin keeps refusing with
-	// 1005. Two in a row ACROSS requests against a rich snapshot is NOT
-	// proof of an empty pool (live 2026-10-08: five accounts with rem=5M
-	// got benched for a month by what looked like a per-minute limit) —
-	// bench briefly and let a targeted refresh decide.
-	key := fmt.Sprintf("%d:%s", cur.ID, mkey)
-	s.mu.Lock()
-	s.quota1005[key]++
-	n := s.quota1005[key]
-	s.mu.Unlock()
-	if n >= 2 {
-		s.store.MarkDead(cur.ID, mkey, time.Now().Add(2*time.Minute).Unix())
-		log.Printf("[pool] 1005 %s ×%d with quota left — benched 2m, refreshing", maskJWT(cur.JWT), n)
-		go s.refreshAndRecheck(*cur, model)
-		return
-	}
-	log.Printf("[pool] 1005 %s still %.0f%% — skip this request, not dead", maskJWT(cur.JWT), frac*100)
+	until := upstream.DeadUntilUnix(entitlementsOf(*cur), model)
+	s.store.MarkDead(cur.ID, mkey, until)
+	log.Printf("[pool] 1005 %s model=%s dead until %d, refreshing", maskJWT(cur.JWT), model, until)
+	go s.refreshAndRecheck(*cur, model)
 }
 
-// refreshAndRecheck pulls a fresh billing snapshot for a 1005-struck
-// account: a real zero benches the model until the period resets; quota
-// still present means the 1005 was a transient limit — clear the strikes,
-// the short bench expires by itself.
+// refreshAndRecheck pulls a fresh billing snapshot after a 1005.
+// Remaining units lift the mark (a per-minute 1005 must not last the
+// period). Zero, or the model missing from the plan, keeps it dead until
+// period_end, or 24h when the snapshot has no end.
 func (s *Server) refreshAndRecheck(acc store.Account, model string) {
 	q, err := s.up.Billing(acc.JWT, acc.DeviceMid)
 	if err != nil {
@@ -420,23 +398,15 @@ func (s *Server) refreshAndRecheck(acc store.Account, model string) {
 	_ = s.store.UpdateQuota(acc.ID, q)
 	s.catalog.MergeFromQuota(q)
 	s.mu.Unlock()
-	if frac, ok := upstream.FracFromEntitlements(q.Entitlements, model); ok && frac <= 0 {
-		until := upstream.DeadUntilUnix(q.Entitlements, model)
-		s.store.MarkDead(acc.ID, upstream.Norm(model), until)
-		log.Printf("[pool] 1005 recheck %s: quota really gone — dead until %d", maskJWT(acc.JWT), until)
+	mkey := upstream.Norm(model)
+	if has, ok := upstream.ModelHasRemaining(q.Entitlements, model); ok && has {
+		s.store.MarkDead(acc.ID, mkey, time.Now().Unix())
+		log.Printf("[pool] 1005 recheck %s model=%s: quota remains — mark cleared", maskJWT(acc.JWT), model)
 		return
 	}
-	s.quota1005Reset(acc.ID, model)
-	log.Printf("[pool] 1005 recheck %s: quota remains — strikes cleared", maskJWT(acc.JWT))
-}
-
-// quota1005Reset clears the consecutive-1005 counter: a clean answer from
-// the account+model proves the snapshot (and the account) alive.
-func (s *Server) quota1005Reset(id int64, model string) {
-	key := fmt.Sprintf("%d:%s", id, upstream.Norm(model))
-	s.mu.Lock()
-	delete(s.quota1005, key)
-	s.mu.Unlock()
+	until := upstream.DeadUntilUnix(q.Entitlements, model)
+	s.store.MarkDead(acc.ID, mkey, until)
+	log.Printf("[pool] 1005 recheck %s model=%s: quota gone — dead until %d", maskJWT(acc.JWT), model, until)
 }
 
 // rebuildCatalogFromStore re-merges the model catalog from the stored

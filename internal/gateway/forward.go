@@ -60,7 +60,6 @@ func (s *Server) routeAnthropic(w http.ResponseWriter, r *http.Request, body []b
 	holdUntil := time.Now().Add(s.cfg.RequestHold)
 	deliver := func(acc *store.Account, resp *http.Response, head []byte) {
 		_ = s.store.Select(acc.ID)
-		s.quota1005Reset(acc.ID, model)
 		s.mu.Lock()
 		s.chatOK[acc.ID] = time.Now()
 		s.mu.Unlock()

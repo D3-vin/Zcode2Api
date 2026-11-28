@@ -112,6 +112,20 @@ func ParseModel(body []byte) string {
 	return data.Model
 }
 
+// ModelHasRemaining reports units left on the named entitlement.
+// A period_end in the past is not remaining: a chat 1005 is newer than the
+// stored snapshot. ok is false when that model is not in the list.
+func ModelHasRemaining(ents []map[string]any, model string) (bool, bool) {
+	want := Norm(model)
+	for _, e := range ents {
+		if want != "" && Norm(Str(e["name"])) != want {
+			continue
+		}
+		return AsInt(e["remaining"]) > 0, true
+	}
+	return false, false
+}
+
 func FracFromEntitlements(ents []map[string]any, model string) (float64, bool) {
 	want := Norm(model)
 	for _, e := range ents {

@@ -111,7 +111,6 @@ func (s *Server) runAsync(ctx context.Context, w http.ResponseWriter, fl http.Fl
 		}
 		// stream chunks: raw SSE payloads from the origin
 		_ = s.store.Select(acc.ID)
-		s.quota1005Reset(acc.ID, model)
 		br := bufio.NewReader(resp.Body)
 		sent := 0
 		for {
