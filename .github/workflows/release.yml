@@ -115,20 +115,28 @@ jobs:
             
             | Platform | File |
             |----------|------|
-            | Windows x64 | `zcode2api-windows-amd64.exe` |
-            | Linux x64 | `zcode2api-linux-amd64` |
-            | macOS Intel | `zcode2api-macos-amd64` |
-            | macOS Apple Silicon | `zcode2api-macos-arm64` |
-            | Config template | `env.example` |
+            | Windows x64 | zcode2api-windows-amd64.exe |
+            | Linux x64 | zcode2api-linux-amd64 |
+            | macOS Intel | zcode2api-macos-amd64 |
+            | macOS Apple Silicon | zcode2api-macos-arm64 |
+            | Config template | env.example |
             
             ## Quick Start
             
-            ```bash
-            # Download binary + env.example
-            # Rename and configure
-            mv env.example .env  # or: ren env.example .env (Windows)
+            Download binary + env.example, rename and configure:
             
-            # Run
+            **Linux/macOS:**
+            ```
+            mv env.example .env
+            ```
+            
+            **Windows:**
+            ```
+            ren env.example .env
+            ```
+            
+            Then run:
+            ```
             ./zcode2api-*
             ```
             
