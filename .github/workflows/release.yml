@@ -82,17 +82,22 @@ jobs:
       - name: Generate release notes
         id: changelog
         run: |
-          # Get previous tag
-          PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
+          # Get previous tag (excluding current)
+          CURRENT_TAG=${GITHUB_REF#refs/tags/}
+          PREV_TAG=$(git tag --sort=-version:refname | grep -v "^${CURRENT_TAG}$" | head -n1)
           
           if [ -z "$PREV_TAG" ]; then
             echo "NOTES=Initial release" >> $GITHUB_OUTPUT
           else
             # Generate changelog from commits between tags
-            CHANGELOG=$(git log ${PREV_TAG}..HEAD --pretty=format:"- %s" --no-merges)
-            echo "NOTES<<EOF" >> $GITHUB_OUTPUT
-            echo "$CHANGELOG" >> $GITHUB_OUTPUT
-            echo "EOF" >> $GITHUB_OUTPUT
+            CHANGELOG=$(git log ${PREV_TAG}..${CURRENT_TAG} --pretty=format:"- %s" --no-merges)
+            if [ -z "$CHANGELOG" ]; then
+              echo "NOTES=No changes" >> $GITHUB_OUTPUT
+            else
+              echo "NOTES<<EOF" >> $GITHUB_OUTPUT
+              echo "$CHANGELOG" >> $GITHUB_OUTPUT
+              echo "EOF" >> $GITHUB_OUTPUT
+            fi
           fi
       
       - name: Create GitHub Release
