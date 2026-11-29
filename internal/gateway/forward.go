@@ -648,7 +648,10 @@ func isCodeZeroEnvelope(full []byte) bool {
 	if strings.TrimSpace(string(doc["code"])) != "0" {
 		return false
 	}
-	if _, ok := doc["logid"]; !ok {
+	// every real acknowledgement carries a non-empty log id; requiring it
+	// keeps a truncated or partial body from being misread as the envelope
+	var logid string
+	if err := json.Unmarshal(doc["logid"], &logid); err != nil || logid == "" {
 		return false
 	}
 	if _, ok := doc["content"]; ok {
