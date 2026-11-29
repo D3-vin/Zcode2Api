@@ -215,6 +215,15 @@ walk:
 					skip[acc.ID] = true
 					continue
 				}
+				if isCodeZeroEnvelope(full) {
+					log.Printf("<< 200 code:0 envelope (origin sent no model reply) %s", maskJWT(acc.JWT))
+					if openai {
+						writeOpenAIError(w, http.StatusBadGateway, codeZeroEnvelopeMsg)
+					} else {
+						writeAnthropicError(w, http.StatusBadGateway, "api_error", codeZeroEnvelopeMsg)
+					}
+					return
+				}
 				resp.Body = io.NopCloser(bytes.NewReader(full[len(head):]))
 				if replyIsEmpty(full) {
 					log.Printf("<< 200 empty reply (no text/tool_use) %s — switching account", maskJWT(acc.JWT))
@@ -576,6 +585,12 @@ func ParseStream(body []byte) bool {
 // SSE must reach the client chunk-by-chunk, not sit in the 4KB server buffer.
 func copyOrigin(w http.ResponseWriter, resp *http.Response, head []byte) {
 	defer resp.Body.Close()
+	// the origin's bare code:0 acknowledgement is not an Anthropic message —
+	// never relay it as a successful empty reply
+	if !upstream.IsSSE(head) && isCodeZeroEnvelope(head) {
+		writeAnthropicError(w, http.StatusBadGateway, "api_error", codeZeroEnvelopeMsg)
+		return
+	}
 	ct := resp.Header.Get("Content-Type")
 	if ct == "" {
 		if upstream.IsSSE(head) {
@@ -613,6 +628,36 @@ type emptyReply struct {
 	acc  *store.Account
 	resp *http.Response
 	head []byte
+}
+
+// codeZeroEnvelopeMsg is the client-facing explanation of ZCode's silent
+// "accepted but not served" reply. Since 2026-11-27 the Start Plan chat path
+// answers 200 + {"code":0,"msg":"","logid":"..."} when a request does not
+// carry the current client's dynamic auth/signature — no SSE, no content.
+// Relaying it as a 200 makes clients see a successful turn with no output.
+const codeZeroEnvelopeMsg = "ZCode refused the Start Plan request (empty code:0 envelope): the origin did not route it to a model — client version or admission mismatch"
+
+// isCodeZeroEnvelope detects that bare acknowledgement. An Anthropic message
+// (or an OpenAI completion) always carries content/choices, so those keys
+// keep the check from firing on a legitimate JSON reply.
+func isCodeZeroEnvelope(full []byte) bool {
+	var doc map[string]json.RawMessage
+	if json.Unmarshal(full, &doc) != nil {
+		return false
+	}
+	if strings.TrimSpace(string(doc["code"])) != "0" {
+		return false
+	}
+	if _, ok := doc["logid"]; !ok {
+		return false
+	}
+	if _, ok := doc["content"]; ok {
+		return false
+	}
+	if _, ok := doc["choices"]; ok {
+		return false
+	}
+	return true
 }
 
 // replyIsEmpty reports a complete upstream answer (JSON message or SSE) that
