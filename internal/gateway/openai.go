@@ -326,6 +326,10 @@ func writeOpenAIFromJSON(w http.ResponseWriter, status int, body io.Reader, id, 
 		writeOpenAIError(w, http.StatusBadGateway, "read origin response: "+err.Error())
 		return
 	}
+	if isCodeZeroEnvelope(raw) {
+		writeOpenAIError(w, http.StatusBadGateway, codeZeroEnvelopeMsg)
+		return
+	}
 	var doc struct {
 		Content []struct {
 			Type string `json:"type"`
