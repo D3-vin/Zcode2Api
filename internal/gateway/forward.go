@@ -308,12 +308,21 @@ func (s *Server) modelIsOffered(model string) bool {
 	if err != nil || len(accs) == 0 {
 		return true // let the normal pool error path handle it
 	}
+	dead := s.store.DeadSet()
+	key := upstream.Norm(model)
 	for _, a := range accs {
+		// cooling/status are transient — keep the hold-retry path for them
+		if a.Status != "" || a.CoolingUntil > time.Now().Unix() {
+			continue
+		}
+		if dead[fmt.Sprintf("%d:%s", a.ID, key)] {
+			continue
+		}
 		ents := entitlementsOf(a)
 		if len(ents) == 0 {
 			return true // plan not scanned yet — never block on incomplete data
 		}
-		if _, ok := upstream.FracFromEntitlements(ents, model); ok {
+		if frac, ok := upstream.FracFromEntitlements(ents, model); ok && frac > 0 {
 			return true
 		}
 	}
