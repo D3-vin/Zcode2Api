@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -42,6 +43,17 @@ func (s *Server) routeAnthropic(w http.ResponseWriter, r *http.Request, body []b
 		model = mapped
 	}
 	model = s.catalog.Resolve(model)
+	// a model absent from every scanned plan can never be served: fail now
+	// instead of walking zero accounts and holding the client for 10 minutes
+	if !s.modelIsOffered(model) {
+		msg := fmt.Sprintf("model %q is not available in any account plan", model)
+		if openai {
+			writeOpenAIError(w, http.StatusBadRequest, msg)
+		} else {
+			writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", msg)
+		}
+		return
+	}
 
 	accs, _ := s.store.Accounts()
 	maxTry := s.cfg.AccountMaxTry
@@ -286,13 +298,47 @@ func encodeBody(obj *orderedDoc) []byte {
 	return obj.MarshalPython()
 }
 
+// modelIsOffered reports whether any account's scanned plan contains model.
+// Cooling/status are ignored on purpose: those are transient and belong to
+// the hold-retry loop. A model that no plan offers is structural — without
+// this check the walk tries zero accounts and waits out REQUEST_HOLD (10m)
+// before replying, which looks like a hung request to the client.
+func (s *Server) modelIsOffered(model string) bool {
+	accs, err := s.store.Accounts()
+	if err != nil || len(accs) == 0 {
+		return true // let the normal pool error path handle it
+	}
+	dead := s.store.DeadSet()
+	key := upstream.Norm(model)
+	for _, a := range accs {
+		// cooling/status are transient — keep the hold-retry path for them
+		if a.Status != "" || a.CoolingUntil > time.Now().Unix() {
+			continue
+		}
+		if dead[fmt.Sprintf("%d:%s", a.ID, key)] {
+			continue
+		}
+		ents := entitlementsOf(a)
+		if len(ents) == 0 {
+			return true // plan not scanned yet — never block on incomplete data
+		}
+		if frac, ok := upstream.FracFromEntitlements(ents, model); ok && frac > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // modelNameMap — client-side aliases to the real billing ids. Names the
 // origin never serves (Claude Code probes claude-*, clients send lowercase
 // glm-*) MUST resolve here before the catalog lookup, or the origin rejects
 // the request as an unknown model.
 var modelNameMap = map[string]string{
-	"glm-5.4":                 "GLM-5.4",
-	"glm-5.3":                 "GLM-5.3",
+	"glm-5.4": "GLM-5.4",
+	// origin's draftModelMigration retires GLM-5.3 in favour of GLM-5.4;
+	// no account plan still offers 5.3, so sending it would hang in the
+	// hold-retry loop instead of reaching an account
+	"glm-5.3":                 "GLM-5.4",
 	"glm-5.3-flash":           "GLM-5.3-Flash",
 	"glm-5.2":                 "GLM-5.2",
 	"glm-5-turbo":             "GLM-5-Turbo",
