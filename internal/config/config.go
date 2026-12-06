@@ -10,7 +10,7 @@ import (
 
 // AppVersion — single source for the startup banner and the dashboard.
 // Override at build: go build -ldflags "-X zcode2api/internal/config.AppVersion=1.0.1"
-var AppVersion = "1.1.2"
+var AppVersion = "1.1.3"
 
 // Deployment constants (hardwired; not env-driven). OriginBaseURL and
 // ClientVersion are vars only so tests can point them at a mock upstream.
@@ -20,7 +20,7 @@ var (
 	OriginBaseURL  = "https://zcode.z.ai"
 	ClientVersion  = "4.0.0"
 	// platform gates plan offers by client version (empirically proven split).
-	BillingClientVersion = "4.0.0"
+	BillingClientVersion = "4.1.2"
 	DefaultModelID       = "GLM-5.4"
 	ClientPlatform       = "darwin-x64"
 	ClientOSCategory     = "macos"
@@ -49,7 +49,8 @@ type Config struct {
 	CaptchaD3URL   string // CAPTCHA_D3_URL
 	CaptchaD3Key   string // CAPTCHA_D3_KEY
 	CaptchaD3Proxy bool   // CAPTCHA_D3_PROXY: pass a pool line into the D3 task
-	RiskCooldown   time.Duration
+	RiskCooldown   time.Duration // RISK_COOLDOWN: bench after a 3012 phase block
+	LoadCooldown   time.Duration // LOAD_COOLDOWN: bench after the 3rd load-block (0 = strikes only)
 	PrecheckBench  time.Duration // PRECHECK_BENCH: chat-health sweep bench for 3012 accounts
 	RequestHold    time.Duration // REQUEST_HOLD: hold a client request while the walk retries (0 = fail fast)
 	ChatDump       string        // CHAT_DUMP: append full client+origin bodies (empty = off)
@@ -76,6 +77,7 @@ func LoadConfig() Config {
 		CaptchaD3Key:   env("CAPTCHA_D3_KEY", ""),
 		CaptchaD3Proxy: true,
 		RiskCooldown:   6 * time.Hour,
+		LoadCooldown:   30 * time.Minute,
 		PrecheckBench:  12 * time.Hour,
 		RequestHold:    10 * time.Minute,
 		ChatDump:       strings.TrimSpace(env("CHAT_DUMP", "")),
@@ -136,6 +138,13 @@ func LoadConfig() Config {
 	if v := env("RISK_COOLDOWN", ""); v != "" {
 		if d := envDuration(v); d > 0 {
 			c.RiskCooldown = d
+		}
+	}
+	// LOAD_COOLDOWN: bench after the 3rd all-egress load block. 0 keeps
+	// the strike counter and does not hide the account.
+	if v := env("LOAD_COOLDOWN", ""); v != "" {
+		if d := envDuration(v); d >= 0 {
+			c.LoadCooldown = d
 		}
 	}
 	// PRECHECK_BENCH: how long the chat precheck benches an account whose

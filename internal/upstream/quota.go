@@ -112,41 +112,66 @@ func ParseModel(body []byte) string {
 	return data.Model
 }
 
-// ModelHasRemaining reports units left on the named entitlement.
-// A period_end in the past is not remaining: a chat 1005 is newer than the
-// stored snapshot. ok is false when that model is not in the list.
-func ModelHasRemaining(ents []map[string]any, model string) (bool, bool) {
+// usableRemaining is the best open bucket for a model. Several rows can share
+// a show_name (daily 3M and a weekend 100M). A one_time grant is ignored
+// before effective_at and after period_end. A recurring row whose period
+// already ended is stale: the snapshot has not rolled, so callers treat the
+// model as still open. ok is false when the model is not in the list.
+func usableRemaining(ents []map[string]any, model string) (rem, tot int, stale, ok bool) {
 	want := Norm(model)
+	now := time.Now().Unix()
+	rem = -1
 	for _, e := range ents {
 		if want != "" && Norm(Str(e["name"])) != want {
 			continue
 		}
-		return AsInt(e["remaining"]) > 0, true
+		ok = true
+		if eff := int64(AsInt(e["effective_at"])); eff > now {
+			continue
+		}
+		pe := int64(AsInt(e["period_end"]))
+		oneTime := strings.EqualFold(Str(e["period"]), "one_time")
+		if oneTime && pe > 0 && pe <= now {
+			continue
+		}
+		r := AsInt(e["remaining"])
+		if r > rem {
+			rem = r
+			tot = AsInt(e["limit"])
+		}
+		if pe > 0 && pe <= now {
+			stale = true
+		}
 	}
-	return false, false
+	if rem < 0 {
+		rem = 0
+	}
+	return rem, tot, stale, ok
+}
+
+// ModelHasRemaining reports units left on the named entitlement.
+// A period_end in the past is not remaining: a chat 1005 is newer than the
+// stored snapshot. ok is false when that model is not in the list.
+func ModelHasRemaining(ents []map[string]any, model string) (bool, bool) {
+	rem, _, _, ok := usableRemaining(ents, model)
+	return ok && rem > 0, ok
 }
 
 func FracFromEntitlements(ents []map[string]any, model string) (float64, bool) {
-	want := Norm(model)
-	for _, e := range ents {
-		name := Str(e["name"])
-		if want != "" && Norm(name) != want {
-			continue
-		}
-		if pe := int64(AsInt(e["period_end"])); pe > 0 && pe <= time.Now().Unix() {
-			return 1, true
-		}
-		rem := AsInt(e["remaining"])
-		tot := AsInt(e["limit"])
+	rem, tot, stale, ok := usableRemaining(ents, model)
+	if !ok {
+		return 0, false
+	}
+	if rem > 0 {
 		if tot > 0 {
 			return float64(rem) / float64(tot), true
 		}
-		if rem > 0 {
-			return 1, true
-		}
-		return 0, true
+		return 1, true
 	}
-	return 0, false
+	if stale {
+		return 1, true
+	}
+	return 0, true
 }
 
 func PeriodEndFromEntitlements(ents []map[string]any, model string) int64 {

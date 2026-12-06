@@ -227,11 +227,20 @@ All settings in `.env` (see `.env.example` for full reference):
 **Account Statuses:**
 - **Active** — ready for requests
 - **Standby** — available but not currently selected
-- **Cooling** — 3 strikes → 30-minute cooldown
+- **Cooling** — temporary pause due to WAF blocks (not quota). Account excluded from pool while `cooling_until` is in future
 - **Exhausted** — quota depleted, waiting for reset
 - **Revoked** — 401 error, invalid JWT
 - **Expired** — JWT expired
 - **Disabled** — manually toggled off (survives quota refresh)
+
+**Strikes & Cooling (WAF protection, not quota):**
+- **Strike counter** shown in dashboard as "X / 3". Strikes don't auto-expire
+- **Cooling cleared by**: successful client response or healthy precheck
+- **Two 3012 in a row** → immediate `RISK_COOLDOWN` pause (default: 6h), counter becomes 1
+- **All lines return 3007/3009/3010/529** → +1 strike. Third strike → `LOAD_COOLDOWN` pause (30 min)
+- **Precheck catches 2×3012** → `PRECHECK_BENCH` pause (default: 12h) without new strike. Precheck retries cooled accounts every 30 min; healthy response returns account early
+- **Client abort** doesn't add strike
+- **1005/empty quota** tracked separately per model, don't increment strikes
 
 ---
 

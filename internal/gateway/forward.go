@@ -121,9 +121,9 @@ walk:
 					s.triggerPrecheckBurst()
 				} else if errors.Is(err, upstream.ErrLoadBlocked) {
 					// every egress load-blocked (no verdict pair — dead lines or
-					// mint outage): strike, cool after 3 strikes for 30 minutes
-					if n := s.store.RiskStrike(acc.ID, 3, 30*time.Minute); n >= 3 {
-						log.Printf("[pool] %s risk-cooled 30m (strikes=%d)", maskJWT(acc.JWT), n)
+					// mint outage): strike, cool after 3 strikes for LOAD_COOLDOWN
+					if n := s.store.RiskStrike(acc.ID, 3, s.cfg.LoadCooldown); n >= 3 {
+						log.Printf("[pool] %s risk-cooled %s (strikes=%d)", maskJWT(acc.JWT), s.cfg.LoadCooldown, n)
 					}
 				}
 				if errors.Is(err, captcha.ErrCaptchaUnavailable) {

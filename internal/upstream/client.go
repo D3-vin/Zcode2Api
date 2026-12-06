@@ -314,6 +314,13 @@ func quotaFromBalance(data map[string]any) store.Quota {
 			addPlan(Str(p["plan_id"]))
 		}
 	}
+	seenEnt := map[string]bool{}
+	addEnt := func(e map[string]any) {
+		q.Entitlements = append(q.Entitlements, e)
+		q.Remaining += AsInt(e["remaining"])
+		q.Used += AsInt(e["used"])
+		q.Limit += AsInt(e["limit"])
+	}
 	bals, _ := data["balances"].([]any)
 	for _, raw := range bals {
 		b, ok := raw.(map[string]any)
@@ -322,16 +329,65 @@ func quotaFromBalance(data map[string]any) store.Quota {
 		}
 		q.Balances = append(q.Balances, b)
 		addPlan(Str(b["plan_id"]))
-		q.Entitlements = append(q.Entitlements, map[string]any{
+		eid := strings.ToLower(Str(b["entitlement_id"]))
+		if eid != "" {
+			seenEnt[eid] = true
+		}
+		addEnt(map[string]any{
 			"name":       firstNonEmpty(Str(b["show_name"]), Str(b["entitlement_id"])),
 			"remaining":  AsInt(b["remaining_units"]),
 			"used":       AsInt(b["used_units"]),
 			"limit":      AsInt(b["total_units"]),
+			"period":     Str(b["period"]),
 			"period_end": unixInt(b["period_end"]),
 		})
-		q.Remaining += AsInt(b["remaining_units"])
-		q.Used += AsInt(b["used_units"])
-		q.Limit += AsInt(b["total_units"])
+	}
+	// A weekend grant often sits on the plan before it has a balances[] row
+	// (same entitlement_id is not added twice).
+	now := time.Now().Unix()
+	for _, raw := range plans {
+		p, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		ends := unixInt(p["ends_at"])
+		if ends == 0 {
+			ends = unixInt(p["expires_at"])
+		}
+		if ends > 0 && ends < now {
+			continue
+		}
+		list, _ := p["entitlements"].([]any)
+		for _, er := range list {
+			e, ok := er.(map[string]any)
+			if !ok {
+				continue
+			}
+			eid := strings.ToLower(Str(e["entitlement_id"]))
+			if eid != "" && seenEnt[eid] {
+				continue
+			}
+			grant := AsInt(e["grant_units"])
+			if grant <= 0 {
+				continue
+			}
+			if eid != "" {
+				seenEnt[eid] = true
+			}
+			period := Str(e["period"])
+			if period == "" {
+				period = "one_time"
+			}
+			addEnt(map[string]any{
+				"name":         firstNonEmpty(Str(e["show_name"]), Str(e["entitlement_id"])),
+				"remaining":    grant,
+				"used":         0,
+				"limit":        grant,
+				"period":       period,
+				"period_end":   ends,
+				"effective_at": unixInt(e["effective_at"]),
+			})
+		}
 	}
 	return q
 }
