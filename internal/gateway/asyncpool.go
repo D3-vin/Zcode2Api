@@ -74,67 +74,78 @@ func (s *Server) runAsync(ctx context.Context, w http.ResponseWriter, fl http.Fl
 		if err != nil || acc == nil {
 			return "no available account"
 		}
-		payload := s.normalizeBody(body, model, acc.JWT, acc.DeviceMid)
-		if attempt == 0 {
-			dumpChatBodies(s.chatDumpPath(), nil, body, payload, maskJWT(acc.JWT))
-		}
-		resp, err := s.up.PostMessages(ctx, acc.JWT, acc.DeviceMid, payload, nil)
-		if err != nil {
-			// network-level failure → switch account with 2^n backoff
-			skip[acc.ID] = true
-			select {
-			case <-ctx.Done():
-				return "canceled"
-			case <-time.After(time.Duration(1<<uint(attempt)) * time.Second):
+		again := false
+		out := func() string {
+			defer s.releaseAccount(acc.ID)
+			payload := s.normalizeBody(body, model, acc.JWT, acc.DeviceMid)
+			if attempt == 0 {
+				dumpChatBodies(s.chatDumpPath(), nil, body, payload, maskJWT(acc.JWT))
 			}
-			continue
-		}
-		if resp == nil {
-			// same (nil,nil) armor as routeAnthropic — PostMessages must
-			// never do this, but a live panic proved it can
-			skip[acc.ID] = true
-			continue
-		}
-		if resp.StatusCode != 200 {
-			head, _, _ := upstream.PeekBody(resp, 256)
-			if resp.StatusCode == http.StatusTooManyRequests || upstream.IsQuotaFamily429(resp.StatusCode, head) || upstream.IsQuotaError(head) {
-				resp.Body.Close()
-				if upstream.IsQuotaFamily429(resp.StatusCode, head) || upstream.IsQuotaError(head) {
-					s.markQuotaDead(acc, model)
-				}
-				skip[acc.ID] = true
-				continue
-			}
-			// surface other statuses as errors (the stream already began)
-			resp.Body.Close()
-			return fmt.Sprintf("upstream HTTP %d", resp.StatusCode)
-		}
-		// stream chunks: raw SSE payloads from the origin
-		_ = s.store.Select(acc.ID)
-		br := bufio.NewReader(resp.Body)
-		sent := 0
-		for {
-			if ctx.Err() != nil {
-				resp.Body.Close()
-				return "canceled" // client gone: stop burning quota
-			}
-			line, err := br.ReadString('\n')
+			resp, err := s.up.PostMessages(ctx, acc.JWT, acc.DeviceMid, payload, nil)
 			if err != nil {
+				// network-level failure → switch account with 2^n backoff
+				skip[acc.ID] = true
+				select {
+				case <-ctx.Done():
+					return "canceled"
+				case <-time.After(time.Duration(1<<uint(attempt)) * time.Second):
+				}
+				again = true
+				return ""
+			}
+			if resp == nil {
+				// same (nil,nil) armor as routeAnthropic — PostMessages must
+				// never do this, but a live panic proved it can
+				skip[acc.ID] = true
+				again = true
+				return ""
+			}
+			if resp.StatusCode != 200 {
+				head, _, _ := upstream.PeekBody(resp, 256)
+				if resp.StatusCode == http.StatusTooManyRequests || upstream.IsQuotaFamily429(resp.StatusCode, head) || upstream.IsQuotaError(head) {
+					resp.Body.Close()
+					if upstream.IsQuotaFamily429(resp.StatusCode, head) || upstream.IsQuotaError(head) {
+						s.markQuotaDead(acc, model)
+					}
+					skip[acc.ID] = true
+					again = true
+					return ""
+				}
+				// surface other statuses as errors (the stream already began)
 				resp.Body.Close()
-				if sent > 0 {
-					return "" // mid-stream end: treat as done (no re-send)
-				}
-				return "upstream stream died"
+				return fmt.Sprintf("upstream HTTP %d", resp.StatusCode)
 			}
-			trimmed := strings.TrimSpace(line)
-			if strings.HasPrefix(trimmed, "data:") {
-				payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
-				if payload != "" {
-					writeSSE(w, fl, "chunk", json.RawMessage(payload))
-					sent++
+			// stream chunks: raw SSE payloads from the origin
+			_ = s.store.Select(acc.ID)
+			br := bufio.NewReader(resp.Body)
+			sent := 0
+			for {
+				if ctx.Err() != nil {
+					resp.Body.Close()
+					return "canceled" // client gone: stop burning quota
+				}
+				line, err := br.ReadString('\n')
+				if err != nil {
+					resp.Body.Close()
+					if sent > 0 {
+						return "" // mid-stream end: treat as done (no re-send)
+					}
+					return "upstream stream died"
+				}
+				trimmed := strings.TrimSpace(line)
+				if strings.HasPrefix(trimmed, "data:") {
+					payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
+					if payload != "" {
+						writeSSE(w, fl, "chunk", json.RawMessage(payload))
+						sent++
+					}
 				}
 			}
+		}()
+		if again {
+			continue
 		}
+		return out
 	}
 	return "retries exhausted"
 }

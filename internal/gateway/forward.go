@@ -95,136 +95,146 @@ walk:
 			if err != nil || acc == nil {
 				break
 			}
-			payload := s.normalizeBody(body, model, acc.JWT, acc.DeviceMid)
-			if !dumped {
-				dumpChatBodies(s.chatDumpPath(), r, body, payload, maskJWT(acc.JWT))
-				dumped = true
-			}
-			log.Printf("POST chat model=%s acc=%s %db", model, maskJWT(acc.JWT), len(payload))
-			resp, err := s.up.PostMessages(r.Context(), acc.JWT, acc.DeviceMid, payload, extra)
-			if err != nil {
-				// the client hung up: nothing downstream can succeed — no strike,
-				// no account switch, stop quietly (the write to a dead
-				// connection is a no-op anyway)
-				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || r.Context().Err() != nil {
-					log.Printf("<< client gone %s", maskJWT(acc.JWT))
-					return
+			finished := false
+			func() {
+				defer s.releaseAccount(acc.ID)
+				payload := s.normalizeBody(body, model, acc.JWT, acc.DeviceMid)
+				if !dumped {
+					dumpChatBodies(s.chatDumpPath(), r, body, payload, maskJWT(acc.JWT))
+					dumped = true
 				}
-				// a WAF phase block is tied to the account identity — cool it
-				// LONG (RISK_COOLDOWN, default 6h) so rotation reaches fresh
-				// accounts fast; re-checking cooled ones is a separate concern
-				if errors.Is(err, upstream.ErrPhaseBlocked) {
-					s.store.RiskStrike(acc.ID, 1, s.cfg.RiskCooldown)
-					log.Printf("[pool] %s phase-cooled %s", maskJWT(acc.JWT), s.cfg.RiskCooldown)
-					// a flag usually isn't alone — re-verify the pool NOW so the
-					// next client request goes straight to a proven account
-					s.triggerPrecheckBurst()
-				} else if errors.Is(err, upstream.ErrLoadBlocked) {
-					// every egress load-blocked (no verdict pair — dead lines or
-					// mint outage): strike, cool after 3 strikes for LOAD_COOLDOWN
-					if n := s.store.RiskStrike(acc.ID, 3, s.cfg.LoadCooldown); n >= 3 {
-						log.Printf("[pool] %s risk-cooled %s (strikes=%d)", maskJWT(acc.JWT), s.cfg.LoadCooldown, n)
-					}
-				}
-				if errors.Is(err, captcha.ErrCaptchaUnavailable) {
-					log.Printf("<< captcha unavailable %s: %v", maskJWT(acc.JWT), err)
-					w.Header().Set("Content-Type", "application/json")
-					w.Header().Set("Retry-After", "5")
-					if openai {
-						writeOpenAIError(w, http.StatusServiceUnavailable, "captcha solve failed; retry later")
+				log.Printf("POST chat model=%s acc=%s %db", model, maskJWT(acc.JWT), len(payload))
+				resp, err := s.up.PostMessages(r.Context(), acc.JWT, acc.DeviceMid, payload, extra)
+				if err != nil {
+					// the client hung up: nothing downstream can succeed — no strike,
+					// no account switch, stop quietly (the write to a dead
+					// connection is a no-op anyway)
+					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || r.Context().Err() != nil {
+						log.Printf("<< client gone %s", maskJWT(acc.JWT))
+						finished = true
 						return
 					}
-					w.WriteHeader(http.StatusServiceUnavailable)
-					w.Write(upstream.CaptchaRequiredJSON())
+					// a WAF phase block is tied to the account identity — cool it
+					// LONG (RISK_COOLDOWN, default 6h) so rotation reaches fresh
+					// accounts fast; re-checking cooled ones is a separate concern
+					if errors.Is(err, upstream.ErrPhaseBlocked) {
+						s.store.RiskStrike(acc.ID, 1, s.cfg.RiskCooldown)
+						log.Printf("[pool] %s phase-cooled %s", maskJWT(acc.JWT), s.cfg.RiskCooldown)
+						// a flag usually isn't alone — re-verify the pool NOW so the
+						// next client request goes straight to a proven account
+						s.triggerPrecheckBurst()
+					} else if errors.Is(err, upstream.ErrLoadBlocked) {
+						// every egress load-blocked (no verdict pair — dead lines or
+						// mint outage): strike, cool after 3 strikes for LOAD_COOLDOWN
+						if n := s.store.RiskStrike(acc.ID, 3, s.cfg.LoadCooldown); n >= 3 {
+							log.Printf("[pool] %s risk-cooled %s (strikes=%d)", maskJWT(acc.JWT), s.cfg.LoadCooldown, n)
+						}
+					}
+					if errors.Is(err, captcha.ErrCaptchaUnavailable) {
+						log.Printf("<< captcha unavailable %s: %v", maskJWT(acc.JWT), err)
+						w.Header().Set("Content-Type", "application/json")
+						w.Header().Set("Retry-After", "5")
+						if openai {
+							writeOpenAIError(w, http.StatusServiceUnavailable, "captcha solve failed; retry later")
+							finished = true
+							return
+						}
+						w.WriteHeader(http.StatusServiceUnavailable)
+						w.Write(upstream.CaptchaRequiredJSON())
+						finished = true
+						return
+					}
+					log.Printf("<< origin err %v", err)
+					skip[acc.ID] = true
 					return
 				}
-				log.Printf("<< origin err %v", err)
-				skip[acc.ID] = true
-				continue
-			}
-			if resp == nil {
-				// armored 2026-10-08: a live (nil,nil) from PostMessages killed
-				// this request with a panic — treat it as an origin error, skip
-				// the account, keep the client alive (the ret() tracer in
-				// PostMessages names the culprit line in the log)
-				log.Printf("<< BUG guard: PostMessages (nil,nil) acc=%s — skipping account", maskJWT(acc.JWT))
-				skip[acc.ID] = true
-				continue
-			}
-			head, _, err := upstream.PeekBody(resp, 512)
-			if err != nil {
-				resp.Body.Close()
-				log.Printf("<< peek %v", err)
-				skip[acc.ID] = true
-				continue
-			}
-			// a 405 is never a legitimate client answer: if the verdict
-			// classifier let one through (truncated head etc.), fail over
-			// to the next account instead of relaying it — the client must
-			// not learn about our account switches
-			if resp.StatusCode == http.StatusMethodNotAllowed {
-				resp.Body.Close()
-				log.Printf("<< 405 passthrough guard %s — switching account", maskJWT(acc.JWT))
-				skip[acc.ID] = true
-				continue
-			}
-			if resp.StatusCode >= 500 && resp.StatusCode <= 504 {
-				resp.Body.Close()
-				log.Printf("<< %d passthrough guard %s — switching account", resp.StatusCode, maskJWT(acc.JWT))
-				skip[acc.ID] = true
-				continue
-			}
-			if resp.StatusCode == http.StatusTooManyRequests {
-				if upstream.IsQuotaFamily429(resp.StatusCode, head) || upstream.IsQuotaError(head) {
-					log.Printf("<< 429 quota-family %s %s", maskJWT(acc.JWT), upstream.BodySnip(head, 80))
+				if resp == nil {
+					// armored 2026-10-08: a live (nil,nil) from PostMessages killed
+					// this request with a panic — treat it as an origin error, skip
+					// the account, keep the client alive (the ret() tracer in
+					// PostMessages names the culprit line in the log)
+					log.Printf("<< BUG guard: PostMessages (nil,nil) acc=%s — skipping account", maskJWT(acc.JWT))
+					skip[acc.ID] = true
+					return
+				}
+				head, _, err := upstream.PeekBody(resp, 512)
+				if err != nil {
+					resp.Body.Close()
+					log.Printf("<< peek %v", err)
+					skip[acc.ID] = true
+					return
+				}
+				// a 405 is never a legitimate client answer: if the verdict
+				// classifier let one through (truncated head etc.), fail over
+				// to the next account instead of relaying it — the client must
+				// not learn about our account switches
+				if resp.StatusCode == http.StatusMethodNotAllowed {
+					resp.Body.Close()
+					log.Printf("<< 405 passthrough guard %s — switching account", maskJWT(acc.JWT))
+					skip[acc.ID] = true
+					return
+				}
+				if resp.StatusCode >= 500 && resp.StatusCode <= 504 {
+					resp.Body.Close()
+					log.Printf("<< %d passthrough guard %s — switching account", resp.StatusCode, maskJWT(acc.JWT))
+					skip[acc.ID] = true
+					return
+				}
+				if resp.StatusCode == http.StatusTooManyRequests {
+					if upstream.IsQuotaFamily429(resp.StatusCode, head) || upstream.IsQuotaError(head) {
+						log.Printf("<< 429 quota-family %s %s", maskJWT(acc.JWT), upstream.BodySnip(head, 80))
+						resp.Body.Close()
+						s.markQuotaDead(acc, model)
+					} else {
+						log.Printf("<< 429 %s %s — switching account", maskJWT(acc.JWT), upstream.BodySnip(head, 80))
+						resp.Body.Close()
+					}
+					skip[acc.ID] = true
+					return
+				}
+				if upstream.IsQuotaError(head) {
+					log.Printf("<< 1005 %s %s", maskJWT(acc.JWT), upstream.BodySnip(head, 80))
 					resp.Body.Close()
 					s.markQuotaDead(acc, model)
-				} else {
-					log.Printf("<< 429 %s %s — switching account", maskJWT(acc.JWT), upstream.BodySnip(head, 80))
+					skip[acc.ID] = true
+					return
+				}
+				if upstream.IsCaptchaError(head) {
+					// a challenge makes the current token batch untrustworthy —
+					// drain the pre-solved stock
+					if inv, ok := s.captcha.(interface{ Invalidate() }); ok {
+						inv.Invalidate()
+					}
+					log.Printf("<< 3007 captcha %s %s", maskJWT(acc.JWT), upstream.BodySnip(head, 80))
 					resp.Body.Close()
-				}
-				skip[acc.ID] = true
-				continue
-			}
-			if upstream.IsQuotaError(head) {
-				log.Printf("<< 1005 %s %s", maskJWT(acc.JWT), upstream.BodySnip(head, 80))
-				resp.Body.Close()
-				s.markQuotaDead(acc, model)
-				skip[acc.ID] = true
-				continue
-			}
-			if upstream.IsCaptchaError(head) {
-				// a challenge makes the current token batch untrustworthy —
-				// drain the pre-solved stock
-				if inv, ok := s.captcha.(interface{ Invalidate() }); ok {
-					inv.Invalidate()
-				}
-				log.Printf("<< 3007 captcha %s %s", maskJWT(acc.JWT), upstream.BodySnip(head, 80))
-				resp.Body.Close()
-				skip[acc.ID] = true
-				continue
-			}
-			// a non-stream 200 whose reply carries no text and no tool call (GLM
-			// sometimes ends with a lone thinking block) is a dud — fail over to
-			// another account; clients like OmniRoute turn it into a 502
-			if resp.StatusCode == http.StatusOK && !ParseStream(body) {
-				full, rerr := io.ReadAll(io.LimitReader(io.MultiReader(bytes.NewReader(head), resp.Body), 8<<20))
-				resp.Body.Close()
-				if rerr != nil {
-					log.Printf("<< read %v", rerr)
 					skip[acc.ID] = true
-					continue
+					return
 				}
-				resp.Body = io.NopCloser(bytes.NewReader(full[len(head):]))
-				if replyIsEmpty(full) {
-					log.Printf("<< 200 empty reply (no text/tool_use) %s — switching account", maskJWT(acc.JWT))
-					skip[acc.ID] = true
-					lastEmpty = &emptyReply{acc: acc, resp: resp, head: head}
-					continue
+				// a non-stream 200 whose reply carries no text and no tool call (GLM
+				// sometimes ends with a lone thinking block) is a dud — fail over to
+				// another account; clients like OmniRoute turn it into a 502
+				if resp.StatusCode == http.StatusOK && !ParseStream(body) {
+					full, rerr := io.ReadAll(io.LimitReader(io.MultiReader(bytes.NewReader(head), resp.Body), 8<<20))
+					resp.Body.Close()
+					if rerr != nil {
+						log.Printf("<< read %v", rerr)
+						skip[acc.ID] = true
+						return
+					}
+					resp.Body = io.NopCloser(bytes.NewReader(full[len(head):]))
+					if replyIsEmpty(full) {
+						log.Printf("<< 200 empty reply (no text/tool_use) %s — switching account", maskJWT(acc.JWT))
+						skip[acc.ID] = true
+						lastEmpty = &emptyReply{acc: acc, resp: resp, head: head}
+						return
+					}
 				}
+				deliver(acc, resp, head)
+				finished = true
+			}()
+			if finished {
+				return
 			}
-			deliver(acc, resp, head)
-			return
 		}
 		if lastEmpty != nil {
 			// every account answered empty — relay the last one honestly

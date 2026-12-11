@@ -10,7 +10,7 @@ import (
 
 // AppVersion — single source for the startup banner and the dashboard.
 // Override at build: go build -ldflags "-X zcode2api/internal/config.AppVersion=1.0.1"
-var AppVersion = "1.1.3"
+var AppVersion = "1.1.4"
 
 // Deployment constants (hardwired; not env-driven). OriginBaseURL and
 // ClientVersion are vars only so tests can point them at a mock upstream.
@@ -20,7 +20,7 @@ var (
 	OriginBaseURL  = "https://zcode.z.ai"
 	ClientVersion  = "4.0.0"
 	// platform gates plan offers by client version (empirically proven split).
-	BillingClientVersion = "4.1.2"
+	BillingClientVersion = "4.2.0"
 	DefaultModelID       = "GLM-5.4"
 	ClientPlatform       = "darwin-x64"
 	ClientOSCategory     = "macos"
@@ -44,11 +44,11 @@ type Config struct {
 	CaptchaOff     bool          // CAPTCHA_MODE=off
 	CaptchaTimeout time.Duration
 	CaptchaRetries int
-	CaptchaMinters int    // CAPTCHA_MINTERS: parallel solver processes (isolated caches)
-	CaptchaSolver  string // CAPTCHA_SOLVER: d3 | node — primary; the other is fallback
-	CaptchaD3URL   string // CAPTCHA_D3_URL
-	CaptchaD3Key   string // CAPTCHA_D3_KEY
-	CaptchaD3Proxy bool   // CAPTCHA_D3_PROXY: pass a pool line into the D3 task
+	CaptchaMinters int           // CAPTCHA_MINTERS: parallel solver processes (isolated caches)
+	CaptchaSolver  string        // CAPTCHA_SOLVER: d3 | node — primary; the other is fallback
+	CaptchaD3URL   string        // CAPTCHA_D3_URL
+	CaptchaD3Key   string        // CAPTCHA_D3_KEY
+	CaptchaD3Proxy bool          // CAPTCHA_D3_PROXY: pass a pool line into the D3 task
 	RiskCooldown   time.Duration // RISK_COOLDOWN: bench after a 3012 phase block
 	LoadCooldown   time.Duration // LOAD_COOLDOWN: bench after the 3rd load-block (0 = strikes only)
 	PrecheckBench  time.Duration // PRECHECK_BENCH: chat-health sweep bench for 3012 accounts
@@ -73,7 +73,7 @@ func LoadConfig() Config {
 		CaptchaRetries: 3,
 		CaptchaMinters: 8,
 		CaptchaSolver:  "d3",
-		CaptchaD3URL:   "https://api.d3-solv.xyz",
+		CaptchaD3URL:   "",
 		CaptchaD3Key:   env("CAPTCHA_D3_KEY", ""),
 		CaptchaD3Proxy: true,
 		RiskCooldown:   6 * time.Hour,

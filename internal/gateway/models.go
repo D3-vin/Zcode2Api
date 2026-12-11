@@ -56,14 +56,23 @@ func (c *Catalog) Resolve(model string) string {
 func (c *Catalog) EnrichConfigs(meta map[string]ModelInfo) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	byNorm := map[string]ModelInfo{}
+	for id, m := range meta {
+		byNorm[upstream.Norm(id)] = m
+	}
 	for i := range c.models {
-		if m, ok := meta[c.models[i].ID]; ok {
-			if m.ContextWindow > 0 {
-				c.models[i].ContextWindow = m.ContextWindow
-			}
-			if m.MaxCompletion > 0 {
-				c.models[i].MaxCompletion = m.MaxCompletion
-			}
+		m, ok := meta[c.models[i].ID]
+		if !ok {
+			m, ok = byNorm[upstream.Norm(c.models[i].ID)]
+		}
+		if !ok {
+			continue
+		}
+		if m.ContextWindow > 0 {
+			c.models[i].ContextWindow = m.ContextWindow
+		}
+		if m.MaxCompletion > 0 {
+			c.models[i].MaxCompletion = m.MaxCompletion
 		}
 	}
 }
@@ -175,46 +184,88 @@ func (s *Server) ModelReport(limit int) []ModelStat {
 	return out
 }
 
+// glm54Window — docs.z.ai lists GLM-5.4 at 1M context and 128K output, the
+// same integers client/configs already stores for GLM-5.3. The live
+// document still omits 5.4 (it only names it as a migration target).
+const (
+	glm54Context = 1_000_000
+	glm54MaxOut  = 128_000
+)
+
+type configModel struct {
+	ModelID       string `json:"modelId"`
+	Name          string `json:"name"`
+	ContextWindow int    `json:"contextWindow"`
+	MaxCompletion int    `json:"maxCompletionTokens"`
+}
+
+// modelMetaFromConfigs reads context windows from client/configs.
+// providers[].models wins; builtinModels fills ids the provider list
+// skipped. GLM-5.4 is filled from glm54Window when origin still omits it.
+func modelMetaFromConfigs(raw []byte) map[string]ModelInfo {
+	var wrap struct {
+		Code int `json:"code"`
+		Data struct {
+			Providers []struct {
+				Models []configModel `json:"models"`
+			} `json:"providers"`
+			BuiltinModels []configModel `json:"builtinModels"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &wrap); err != nil || wrap.Code != 0 {
+		return nil
+	}
+	meta := map[string]ModelInfo{}
+	put := func(m configModel, overwrite bool) {
+		if m.ModelID == "" {
+			return
+		}
+		if _, ok := meta[m.ModelID]; ok && !overwrite {
+			return
+		}
+		name := m.Name
+		if name == "" {
+			name = m.ModelID
+		}
+		meta[m.ModelID] = ModelInfo{
+			ID:            m.ModelID,
+			Name:          name,
+			ContextWindow: m.ContextWindow,
+			MaxCompletion: m.MaxCompletion,
+		}
+	}
+	for _, m := range wrap.Data.BuiltinModels {
+		put(m, false)
+	}
+	for _, p := range wrap.Data.Providers {
+		for _, m := range p.Models {
+			put(m, true)
+		}
+	}
+	if _, ok := meta["GLM-5.4"]; !ok {
+		meta["GLM-5.4"] = ModelInfo{
+			ID: "GLM-5.4", Name: "GLM-5.4",
+			ContextWindow: glm54Context, MaxCompletion: glm54MaxOut,
+		}
+	}
+	return meta
+}
+
 // enrichCatalogFromConfigs pulls the client model metadata (context window,
 // reasoning config) from the origin client/configs endpoint (the shared
 // captcha.ClientConfigs fetch) and merges it into the billing-derived
 // catalog.
 func (s *Server) enrichCatalogFromConfigs() {
 	raw := captcha.ClientConfigs(context.Background())
-	if raw == nil {
-		log.Printf("[models] client/configs: no data")
-		return
-	}
-	var wrap struct {
-		Code int `json:"code"`
-		Data struct {
-			Providers []struct {
-				ID     string `json:"id"`
-				Models []struct {
-					ModelID       string `json:"modelId"`
-					Name          string `json:"name"`
-					ContextWindow int    `json:"contextWindow"`
-					MaxCompletion int    `json:"maxCompletionTokens"`
-				} `json:"models"`
-			} `json:"providers"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &wrap); err != nil || wrap.Code != 0 {
-		log.Printf("[models] client/configs parse: %v", err)
-		return
-	}
-	meta := map[string]ModelInfo{}
-	for _, p := range wrap.Data.Providers {
-		for _, m := range p.Models {
-			if m.ModelID == "" {
-				continue
-			}
-			meta[m.ModelID] = ModelInfo{
-				ID:            m.ModelID,
-				Name:          m.Name,
-				ContextWindow: m.ContextWindow,
-				MaxCompletion: m.MaxCompletion,
-			}
+	meta := modelMetaFromConfigs(raw)
+	if meta == nil {
+		if raw == nil {
+			log.Printf("[models] client/configs: no data")
+		} else {
+			log.Printf("[models] client/configs parse failed")
+		}
+		meta = map[string]ModelInfo{
+			"GLM-5.4": {ID: "GLM-5.4", Name: "GLM-5.4", ContextWindow: glm54Context, MaxCompletion: glm54MaxOut},
 		}
 	}
 	s.catalog.EnrichConfigs(meta)

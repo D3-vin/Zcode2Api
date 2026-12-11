@@ -36,6 +36,10 @@ type Server struct {
 	// dies (quota/flag/cooling) — per-request rotation presented the origin
 	// a farm (dozens of identities alternating through one line)
 	stickyAcc map[string]int64
+	// busy: accounts with a chat still in flight. A second concurrent
+	// request spills to another free account and comes back when this
+	// one is idle. Sequential requests stay on the sticky account.
+	busy map[int64]int
 	// per-account egress binding: device-mid → its own pool line (random on
 	// first use, rebound only when the line stops answering) — one account
 	// walks from one IP, like N independent IDE installs
@@ -68,6 +72,7 @@ func NewServer(cfg config.Config) (*Server, error) {
 		cfg:         cfg,
 		store:       st,
 		stickyAcc:   map[string]int64{},
+		busy:        map[int64]int{},
 		accLine:     map[string]*url.URL{},
 		hotLine:     map[string]time.Time{},
 		chatChecked: map[int64]time.Time{},
@@ -334,6 +339,9 @@ func (s *Server) pickExcept(model string, skip map[int64]bool) (*store.Account, 
 	// Per-request round-robin made the origin see a farm: dozens of
 	// identities alternating through one line, every request a new account
 	// (live 2026-10-09: each request → next account via one proxy).
+	// A sticky account that is already answering spills this request onto
+	// another free account without moving the home. The caller releases
+	// the reservation when the attempt ends.
 	s.mu.Lock()
 	stickyID := s.stickyAcc[mkey]
 	s.mu.Unlock()
@@ -342,24 +350,49 @@ func (s *Server) pickExcept(model string, skip map[int64]bool) (*store.Account, 
 			stickyID = act.ID
 		}
 	}
+	var sticky *store.Account
 	if stickyID != 0 {
 		for _, a := range accs {
 			if a.ID != stickyID {
 				continue
 			}
 			if servable(a) {
-				return &a, nil
+				a := a
+				sticky = &a
 			}
 			break // the sticky account died — fall through and pick a new one
 		}
 	}
-	// per-model rotation cursor: each model gets its own round-robin
-	// start position
+	if sticky != nil && s.reserve(sticky.ID, false) {
+		return sticky, nil
+	}
+	// per-model rotation cursor. A busy home spills without moving.
+	// A dead home is replaced by the account we land on.
 	start := s.store.Rotate("m:"+mkey, len(accs))
 	order := append(accs[start:], accs[:start]...)
 	for _, a := range order {
 		a := a
-		if !servable(a) {
+		if sticky != nil && a.ID == sticky.ID {
+			continue
+		}
+		if !servable(a) || !s.reserve(a.ID, false) {
+			continue
+		}
+		if sticky == nil {
+			s.mu.Lock()
+			s.stickyAcc[mkey] = a.ID
+			s.mu.Unlock()
+		} else {
+			log.Printf("[pool] #%d busy — %s on #%d", sticky.ID, model, a.ID)
+		}
+		return &a, nil
+	}
+	if sticky != nil && s.reserve(sticky.ID, true) {
+		return sticky, nil
+	}
+	for _, a := range order {
+		a := a
+		if !servable(a) || !s.reserve(a.ID, true) {
 			continue
 		}
 		s.mu.Lock()
@@ -368,6 +401,31 @@ func (s *Server) pickExcept(model string, skip map[int64]bool) (*store.Account, 
 		return &a, nil
 	}
 	return nil, fmt.Errorf("pool empty for model %s", model)
+}
+
+// reserve marks an account in flight. share is false while a free account
+// is still wanted; true piles a request onto an account that is already busy.
+func (s *Server) reserve(id int64, share bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !share && s.busy[id] > 0 {
+		return false
+	}
+	if s.busy == nil {
+		s.busy = map[int64]int{}
+	}
+	s.busy[id]++
+	return true
+}
+
+func (s *Server) releaseAccount(id int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.busy[id] <= 1 {
+		delete(s.busy, id)
+		return
+	}
+	s.busy[id]--
 }
 
 func (s *Server) markQuotaDead(cur *store.Account, model string) {
