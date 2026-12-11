@@ -18,7 +18,7 @@ var (
 	AccountsDBPath = "data/accounts.db"
 	KeysFilePath   = env("ZCODE_KEYS", "tokens.txt")
 	OriginBaseURL  = "https://zcode.z.ai"
-	ClientVersion  = "4.0.0"
+	ClientVersion  = "4.2.0"
 	// platform gates plan offers by client version (empirically proven split).
 	BillingClientVersion = "4.2.0"
 	DefaultModelID       = "GLM-5.4"
