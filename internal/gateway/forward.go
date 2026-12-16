@@ -42,6 +42,7 @@ func (s *Server) routeAnthropic(w http.ResponseWriter, r *http.Request, body []b
 		model = mapped
 	}
 	model = s.catalog.Resolve(model)
+	body = s.resolveRemoteMedia(r.Context(), body)
 
 	accs, _ := s.store.Accounts()
 	maxTry := s.cfg.AccountMaxTry
@@ -58,6 +59,7 @@ func (s *Server) routeAnthropic(w http.ResponseWriter, r *http.Request, body []b
 	// to REQUEST_HOLD (0 = legacy fail-fast). While everything is benched a
 	// re-walk costs nothing — pickExcept refuses without origin traffic.
 	holdUntil := time.Now().Add(s.cfg.RequestHold)
+	estTokens := upstream.EstimateInputTokens(body)
 	deliver := func(acc *store.Account, resp *http.Response, head []byte) {
 		_ = s.store.Select(acc.ID)
 		s.mu.Lock()
@@ -91,7 +93,7 @@ walk:
 		skip := map[int64]bool{}
 		extra := r.Header
 		for tried := 0; tried < maxTry; tried++ {
-			acc, err := s.pickExcept(model, skip)
+			acc, err := s.pickExcept(model, skip, estTokens)
 			if err != nil || acc == nil {
 				break
 			}
@@ -347,7 +349,9 @@ func (s *Server) normalizeBody(body []byte, model, jwt, deviceMid string) []byte
 		}
 	}
 
-	// messages: plain-string content must become a text block
+	// messages: plain-string content must become a text block; unfold
+	// Anthropic document blocks that origin ignores (text/content) or rejects
+	// (non-PDF base64) while keeping native PDF documents intact
 	if mv, ok := obj.Get("messages"); ok {
 		if msgs, ok := mv.([]any); ok {
 			for i, m := range msgs {
@@ -361,8 +365,12 @@ func (s *Server) normalizeBody(body []byte, model, jwt, deviceMid string) []byte
 						block.Set("type", "text")
 						block.Set("text", cs)
 						doc.Set("content", []any{block})
-						msgs[i] = doc
+					} else if arr, ok := c.([]any); ok && bytes.Contains(body, []byte(`"document"`)) {
+						if next, ch := normalizeDocumentsInContent(arr); ch {
+							doc.Set("content", next)
+						}
 					}
+					msgs[i] = doc
 				}
 			}
 			obj.Set("messages", msgs)

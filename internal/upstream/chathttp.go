@@ -31,7 +31,7 @@ func chatTransport(proxyURL *url.URL) *http.Transport {
 	t := &http.Transport{
 		DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 120 * time.Second,
+		ResponseHeaderTimeout: 40 * time.Second, // live first bytes were ≤25s; a silent line rotates instead of stalling the client
 		MaxIdleConnsPerHost:   8,
 		IdleConnTimeout:       90 * time.Second,
 	}
@@ -40,6 +40,17 @@ func chatTransport(proxyURL *url.URL) *http.Transport {
 	}
 	actual, _ := chatTransports.LoadOrStore(key, t)
 	return actual.(*http.Transport)
+}
+
+// dropChatTransport evicts a failed proxy's cached transport so thousands of
+// rotating sid_* URLs don't accumulate transports forever.
+func dropChatTransport(proxyURL *url.URL) {
+	if proxyURL == nil {
+		return
+	}
+	if v, loaded := chatTransports.LoadAndDelete(proxyURL.String()); loaded {
+		v.(*http.Transport).CloseIdleConnections()
+	}
 }
 
 func egressLabel(proxyURL *url.URL) string {

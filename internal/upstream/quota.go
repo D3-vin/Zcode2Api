@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"regexp"
@@ -112,17 +113,22 @@ func ParseModel(body []byte) string {
 	return data.Model
 }
 
-// usableRemaining is the best open bucket for a model. Several rows can share
-// a show_name (daily 3M and a weekend 100M). A one_time grant is ignored
-// before effective_at and after period_end. A recurring row whose period
-// already ended is stale: the snapshot has not rolled, so callers treat the
-// model as still open. ok is false when the model is not in the list.
+// usableRemaining is the spendable balance of the requested model.
+// Rows of other models are ignored. A plan grant (grant=true) shares the
+// show_name but is not a balance origin will spend, so it does not open
+// the model. A one_time balance is ignored before effective_at and after
+// period_end. A recurring row whose period already ended is stale: the
+// snapshot has not rolled, so callers treat the model as still open.
+// ok is false when the model has no balance row.
 func usableRemaining(ents []map[string]any, model string) (rem, tot int, stale, ok bool) {
 	want := Norm(model)
 	now := time.Now().Unix()
 	rem = -1
 	for _, e := range ents {
 		if want != "" && Norm(Str(e["name"])) != want {
+			continue
+		}
+		if grant, _ := e["grant"].(bool); grant {
 			continue
 		}
 		ok = true
@@ -155,6 +161,113 @@ func usableRemaining(ents []map[string]any, model string) (rem, tot int, stale, 
 func ModelHasRemaining(ents []map[string]any, model string) (bool, bool) {
 	rem, _, _, ok := usableRemaining(ents, model)
 	return ok && rem > 0, ok
+}
+
+// SpendableRemaining is the current balance of the model. ok is false when
+// the model is absent or the period already ended (the snapshot has not
+// rolled, so the number is not something to compare against a request).
+func SpendableRemaining(ents []map[string]any, model string) (int, bool) {
+	rem, _, stale, ok := usableRemaining(ents, model)
+	if !ok || stale {
+		return 0, false
+	}
+	return rem, true
+}
+
+// EstimateInputTokens is a rough input size: JSON string bytes / 4, plus a
+// flat estimate per base64 media payload (so large images/PDFs don't inflate
+// the estimate 100x and skip usable accounts).
+// ponytail: not origin's tokenizer. Counts keys too, so it runs high.
+// A real tokenizer replaces this if the over-count starts skipping accounts
+// that would have answered.
+func EstimateInputTokens(body []byte) int {
+	n := 0
+	media := 0
+	dec := json.NewDecoder(bytes.NewReader(body))
+	type frame struct {
+		isObj        bool
+		expectKey    bool
+		curKey       string
+		isSource     bool
+		isBase64     bool
+		pendingBytes int
+	}
+	var stack []frame
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		switch t := tok.(type) {
+		case json.Delim:
+			switch t {
+			case '{':
+				isSrc := false
+				if len(stack) > 0 {
+					top := &stack[len(stack)-1]
+					if top.isObj && top.expectKey {
+						top.expectKey = false
+					} else if top.isObj && top.curKey == "source" {
+						isSrc = true
+					}
+					top.curKey = ""
+				}
+				stack = append(stack, frame{isObj: true, expectKey: true, isSource: isSrc})
+			case '}':
+				if len(stack) > 0 {
+					top := stack[len(stack)-1]
+					stack = stack[:len(stack)-1]
+					if top.isSource {
+						if top.isBase64 {
+							media++
+						} else {
+							n += top.pendingBytes
+						}
+					}
+				}
+			case '[':
+				if len(stack) > 0 {
+					stack[len(stack)-1].curKey = ""
+				}
+				stack = append(stack, frame{})
+			case ']':
+				if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
+				}
+			}
+		case string:
+			if len(stack) > 0 {
+				top := &stack[len(stack)-1]
+				if top.isObj && top.expectKey {
+					top.curKey = t
+					top.expectKey = false
+					n += len(t)
+					continue
+				}
+				if top.isObj && top.curKey == "type" && t == "base64" {
+					top.isBase64 = true
+				}
+				if top.isSource && top.isObj && top.curKey == "data" {
+					top.pendingBytes += len(t)
+					top.curKey = ""
+					top.expectKey = true
+					continue
+				}
+				top.curKey = ""
+				top.expectKey = true
+			}
+			n += len(t)
+		default:
+			if len(stack) > 0 && stack[len(stack)-1].isObj {
+				stack[len(stack)-1].curKey = ""
+				stack[len(stack)-1].expectKey = true
+			}
+		}
+	}
+	if n == 0 && media == 0 {
+		n = len(body)
+	}
+	return n/4 + media*1500
 }
 
 func FracFromEntitlements(ents []map[string]any, model string) (float64, bool) {

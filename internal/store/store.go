@@ -211,11 +211,32 @@ func (s *Store) Remove(id int64) error {
 }
 
 func (s *Store) DeleteExpired() (int64, error) {
+	return s.DeleteByStatus("expired")
+}
+
+// DeleteByStatus removes every row with that status. The home flag moves
+// to the lowest remaining id when the deleted set held it.
+func (s *Store) DeleteByStatus(status string) (int64, error) {
+	switch status {
+	case "expired", "revoked", "disabled":
+	default:
+		return 0, fmt.Errorf("unsupported status %q", status)
+	}
+	return s.deleteWhere(`status=?`, status)
+}
+
+// DeleteCooling removes accounts whose cooldown is still in the future.
+// A status (revoked/expired/disabled) wins over cooling, same as the dashboard.
+func (s *Store) DeleteCooling(now int64) (int64, error) {
+	return s.deleteWhere(`status='' AND cooling_until>?`, now)
+}
+
+func (s *Store) deleteWhere(where string, arg any) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var wasActive int
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM accounts WHERE status='expired' AND active=1`).Scan(&wasActive)
-	res, err := s.db.Exec(`DELETE FROM accounts WHERE status='expired'`)
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM accounts WHERE active=1 AND `+where, arg).Scan(&wasActive)
+	res, err := s.db.Exec(`DELETE FROM accounts WHERE `+where, arg)
 	if err != nil {
 		return 0, err
 	}

@@ -125,6 +125,41 @@ function spinBtn(btn) {
 function openModal(id) { document.getElementById(id).classList.add('open'); }
 function closeModal(id) { document.getElementById(id).classList.remove('open'); }
 
+// askConfirm replaces window.confirm so the dashboard does not use the browser dialog.
+function askConfirm(message) {
+  let overlay = document.getElementById('modal-confirm');
+  if (!overlay) {
+    overlay = document.createElement('div');
+    overlay.id = 'modal-confirm';
+    overlay.className = 'modal-overlay';
+    overlay.innerHTML = '<div class="modal" style="max-width:420px"><div class="modal-title">Confirm</div><div id="confirm-text" style="margin-top:14px;font-size:14px;line-height:1.45;color:var(--ink)"></div><div class="dialog-actions"><button class="dialog-btn" id="confirm-no" type="button">Cancel</button><button class="dialog-btn-primary" id="confirm-yes" type="button" style="background:var(--red);border-color:var(--red)">Delete</button></div></div>';
+    document.body.appendChild(overlay);
+  }
+  document.getElementById('confirm-text').textContent = message;
+  overlay.classList.add('open');
+  return new Promise(function (resolve) {
+    const yes = document.getElementById('confirm-yes');
+    const no = document.getElementById('confirm-no');
+    function finish(ok) {
+      overlay.classList.remove('open');
+      yes.onclick = null;
+      no.onclick = null;
+      overlay.onclick = null;
+      document.removeEventListener('keydown', onKey);
+      resolve(ok);
+    }
+    function onKey(e) {
+      if (e.key === 'Escape') finish(false);
+      if (e.key === 'Enter') finish(true);
+    }
+    yes.onclick = function () { finish(true); };
+    no.onclick = function () { finish(false); };
+    overlay.onclick = function (e) { if (e.target === overlay) finish(false); };
+    document.addEventListener('keydown', onKey);
+    yes.focus();
+  });
+}
+
 function renderHeader(active) {
   // header is static HTML now; just mark the active nav link + version
   document.querySelectorAll('.admin-nav-link').forEach(a => a.classList.remove('active'));

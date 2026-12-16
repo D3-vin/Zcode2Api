@@ -2,12 +2,14 @@ package gateway
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 	"zcode2api/internal/upstream"
 	"zcode2api/internal/util"
 )
@@ -177,12 +179,16 @@ type oaToolCall struct {
 
 func openaiMsgToAnth(m oaMessage) map[string]any {
 	if m.Role == "tool" {
+		var content any = m.Text()
+		if blocks := m.contentBlocks(); blocks != nil {
+			content = blocks
+		}
 		return map[string]any{
 			"role": "user",
 			"content": []any{map[string]any{
 				"type":        "tool_result",
 				"tool_use_id": m.ToolCallID,
-				"content":     m.Text(),
+				"content":     content,
 			}},
 		}
 	}
@@ -205,7 +211,8 @@ func openaiMsgToAnth(m oaMessage) map[string]any {
 		}
 		return map[string]any{"role": "assistant", "content": blocks}
 	}
-	// multimodal content: text parts + image_url data-URLs → image blocks
+	// multimodal content: text, image_url/input_image (data-URL or http(s)),
+	// and file parts (PDF/image/text) → Anthropic blocks
 	if blocks := m.contentBlocks(); blocks != nil {
 		return map[string]any{"role": m.Role, "content": blocks}
 	}
@@ -213,18 +220,21 @@ func openaiMsgToAnth(m oaMessage) map[string]any {
 }
 
 // contentBlocks converts OpenAI multimodal parts to Anthropic blocks.
-// Data-URL images become base64 image blocks; remote URLs are skipped
 // Nil = plain string content.
 func (m oaMessage) contentBlocks() []any {
 	if len(m.Content) == 0 || m.Content[0] != '[' {
 		return nil
 	}
 	var parts []struct {
-		Type     string `json:"type"`
-		Text     string `json:"text"`
-		ImageURL *struct {
-			URL string `json:"url"`
-		} `json:"image_url"`
+		Type     string          `json:"type"`
+		Text     string          `json:"text"`
+		ImageURL json.RawMessage `json:"image_url"`
+		File     *struct {
+			Filename string `json:"filename"`
+			FileData string `json:"file_data"`
+			FileID   string `json:"file_id"`
+			URL      string `json:"url"`
+		} `json:"file"`
 	}
 	if json.Unmarshal(m.Content, &parts) != nil {
 		return nil
@@ -236,28 +246,124 @@ func (m oaMessage) contentBlocks() []any {
 			if p.Text != "" {
 				blocks = append(blocks, map[string]any{"type": "text", "text": p.Text})
 			}
-		case "image_url":
-			if p.ImageURL == nil {
+		case "image_url", "input_image":
+			imgURL := extractOpenAIImageURL(p.ImageURL)
+			if imgURL == "" {
 				continue
 			}
-			if media, data, ok := strings.Cut(p.ImageURL.URL, ","); ok &&
-				strings.HasPrefix(media, "data:") {
-				fmt_ := strings.TrimPrefix(media, "data:")
-				if i := strings.Index(fmt_, ";"); i >= 0 {
-					fmt_ = fmt_[:i]
+			if mt, data, isB64, ok := parseDataURL(imgURL); ok && isB64 {
+				if norm, ok := normalizeImageMedia(mt); ok {
+					mt = norm
 				}
 				blocks = append(blocks, map[string]any{
 					"type": "image", "source": map[string]any{
-						"type": "base64", "media_type": fmt_, "data": data,
+						"type": "base64", "media_type": mt, "data": data,
+					},
+				})
+			} else if strings.HasPrefix(imgURL, "http://") || strings.HasPrefix(imgURL, "https://") {
+				blocks = append(blocks, map[string]any{
+					"type": "image", "source": map[string]any{
+						"type": "url", "url": imgURL,
 					},
 				})
 			}
+		case "file":
+			if p.File == nil {
+				continue
+			}
+			ref := strings.TrimSpace(p.File.FileData)
+			if ref == "" {
+				ref = strings.TrimSpace(p.File.URL)
+			}
+			blocks = append(blocks, openaiFileBlocks(strings.TrimSpace(p.File.Filename), ref)...)
 		}
 	}
 	if len(blocks) == 0 {
 		return nil
 	}
 	return blocks
+}
+
+func extractOpenAIImageURL(raw json.RawMessage) string {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	if raw[0] == '"' {
+		var s string
+		_ = json.Unmarshal(raw, &s)
+		return strings.TrimSpace(s)
+	}
+	var obj struct {
+		URL string `json:"url"`
+	}
+	if json.Unmarshal(raw, &obj) == nil {
+		return strings.TrimSpace(obj.URL)
+	}
+	return ""
+}
+
+func openaiFileBlocks(filename, fileData string) []any {
+	if fileData == "" {
+		return nil
+	}
+	if mt, payload, isB64, ok := parseDataURL(fileData); ok {
+		if (mt == "" || mt == "application/octet-stream") && strings.HasSuffix(strings.ToLower(filename), ".pdf") {
+			mt = "application/pdf"
+		}
+		if mt == "application/pdf" {
+			doc := map[string]any{
+				"type": "document",
+				"source": map[string]any{
+					"type": "base64", "media_type": "application/pdf", "data": payload,
+				},
+			}
+			if filename != "" {
+				doc["title"] = filename
+			}
+			return []any{doc}
+		}
+		if imgMT, ok := normalizeImageMedia(mt); ok {
+			return []any{map[string]any{
+				"type": "image",
+				"source": map[string]any{
+					"type": "base64", "media_type": imgMT, "data": payload,
+				},
+			}}
+		}
+		text := payload
+		if isB64 {
+			decoded, ok := decodeBase64Loose(payload)
+			if !ok || !utf8.Valid(decoded) {
+				return nil
+			}
+			text = string(decoded)
+		}
+		return []any{map[string]any{"type": "text", "text": formatFileText(filename, "", text)}}
+	}
+	if strings.HasPrefix(fileData, "http://") || strings.HasPrefix(fileData, "https://") {
+		doc := map[string]any{
+			"type":   "document",
+			"source": map[string]any{"type": "url", "url": fileData},
+		}
+		if filename != "" {
+			doc["title"] = filename
+		}
+		return []any{doc}
+	}
+	if strings.HasSuffix(strings.ToLower(filename), ".pdf") && strings.HasPrefix(fileData, "JVBERi0") {
+		doc := map[string]any{
+			"type": "document",
+			"source": map[string]any{
+				"type": "base64", "media_type": "application/pdf", "data": fileData,
+			},
+		}
+		if filename != "" {
+			doc["title"] = filename
+		}
+		return []any{doc}
+	}
+	return []any{map[string]any{"type": "text", "text": formatFileText(filename, "", fileData)}}
 }
 
 func (s *Server) writeOpenAIFromOrigin(w http.ResponseWriter, resp *http.Response, head []byte, rest io.ReadCloser, outModel string, stream bool) {

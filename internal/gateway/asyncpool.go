@@ -64,13 +64,14 @@ func (s *Server) handleAsyncMessages(w http.ResponseWriter, r *http.Request) {
 
 // runAsync streams upstream chunks; returns "" on done, else the error text.
 func (s *Server) runAsync(ctx context.Context, w http.ResponseWriter, fl http.Flusher, body []byte, ticket string) string {
+	body = s.resolveRemoteMedia(ctx, body)
 	model := upstream.ParseModel(body)
 	skip := map[int64]bool{}
 	for attempt := 0; attempt <= asyncMaxRetries; attempt++ {
 		if ctx.Err() != nil {
 			return "canceled"
 		}
-		acc, err := s.pickExcept(model, skip)
+		acc, err := s.pickExcept(model, skip, upstream.EstimateInputTokens(body))
 		if err != nil || acc == nil {
 			return "no available account"
 		}

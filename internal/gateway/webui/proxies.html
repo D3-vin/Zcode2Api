@@ -101,7 +101,7 @@
   </div>
 </div>
 <div class="toast-container" id="toasts"></div>
-<script src="/app.js?v=1.0.6"></script>
+<script src="/app.js?v=1.1.1"></script>
 <script>
 const PAGE = 'proxies';
 let PROXIES = [];
@@ -146,7 +146,7 @@ async function saveProxy() {
 async function delProxy(id) { await post('/api/proxies/delete', { id }); await refreshProxies(); }
 async function clearAll() {
   if (!PROXIES.length) return;
-  if (!confirm('Delete all ' + PROXIES.length + ' proxy lines?')) return;
+  if (!await askConfirm('Delete all ' + PROXIES.length + ' proxy lines? This cannot be undone.')) return;
   await post('/api/proxies/clear', {});
   SHOW_ALL = false;
   toast('All lines deleted', 'ok');

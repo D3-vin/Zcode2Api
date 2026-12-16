@@ -40,9 +40,8 @@ type Client struct {
 	// ProfileForAccount returns a per-account bound proxy URL (dashboard
 	// proxy profiles / auto per-account binding); nil = fall through to the pool.
 	ProfileForAccount func(accDeviceMid string) *url.URL
-	// OnEgressFail reports that the account's swap-0 egress line failed at
-	// CONNECT level (dead proxy) — the gateway rebinds the account to a
-	// fresh line. Verdict-level failures are NOT reported (the line answers).
+	// OnEgressFail reports a line this account should leave (connect failure
+	// or a load/429 verdict). The gateway rebinds that account off it.
 	OnEgressFail func(accDeviceMid string, dead *url.URL)
 
 	egMu   sync.Mutex
@@ -386,6 +385,7 @@ func quotaFromBalance(data map[string]any) store.Quota {
 				"period":       period,
 				"period_end":   ends,
 				"effective_at": unixInt(e["effective_at"]),
+				"grant":        true, // card only; chat spends balances[]
 			})
 		}
 	}
@@ -457,6 +457,51 @@ var ErrLoadBlocked = errors.New("no egress accepted the request (load-blocked)")
 // reaches fresh accounts fast.
 var ErrPhaseBlocked = fmt.Errorf("waf phase: %w", ErrLoadBlocked)
 
+// ErrRateLimited: origin answered a non-quota, non-load 429 (e.g. code 3008
+// "Too many requests in progress") — the egress reached origin, so the line
+// is alive and the account is not WAF-flagged. Gateway switches account
+// without RiskStrike / LoadCooldown.
+var ErrRateLimited = errors.New("origin rate-limited request (429)")
+
+// ErrEgressFailed: every attempt failed at the transport/proxy level with
+// zero HTTP responses from origin — gateway switches account without blaming
+// the account with RiskStrike.
+var ErrEgressFailed = errors.New("all egress lines failed at transport level")
+
+// nextChatLine picks the egress for this attempt: the account's bound line
+// first (including any fresh line rebindAccountLine just switched it to on a
+// prior swap), falling back to an untried pool line.
+func (c *Client) nextChatLine(mid string, swap int, tried map[string]struct{}) *url.URL {
+	if c.ProfileForAccount != nil {
+		if u := c.ProfileForAccount(mid); u != nil {
+			if _, seen := tried[u.String()]; !seen {
+				return u
+			}
+		}
+	}
+	pool := c.Pool
+	if pool == nil && c.Sticky != nil {
+		pool = c.Sticky.Pool
+	}
+	if pool == nil {
+		if swap == 0 && c.Sticky != nil {
+			return c.Sticky.Next()
+		}
+		return nil
+	}
+	u := pool.RandomExcludingSet(tried)
+	if u != nil && c.Sticky != nil {
+		c.Sticky.Pin(u)
+	}
+	return u
+}
+
+func (c *Client) noteDeadLine(mid string, u *url.URL) {
+	if u != nil && c.OnEgressFail != nil {
+		c.OnEgressFail(mid, u)
+	}
+}
+
 // PostMessages sends one chat request: up to LOAD_SWAPS+1 egress attempts
 // (sticky proxy, rotating on load verdicts and dead proxies), a fresh
 // single-use captcha param per attempt (minted direct from this host).
@@ -473,11 +518,15 @@ func (c *Client) PostMessages(ctx context.Context, jwt, deviceMid string, body [
 		return r, e
 	}
 	loadSwaps := c.Cfg.LoadSwaps
-	var exclude *url.URL
-	busy := 0        // 3010 admission-limit busy-retries (same egress)
-	raRetries := 0   // plain-429 Retry-After in-place retries
-	deadTries := 0   // 502/5xx in-place retries (Mac: same query/trace, new request-id)
-	wafVerdicts := 0 // 3012 identity verdicts — the only phase-block proof
+	tried := map[string]struct{}{}
+	var reuse *url.URL
+	busy := 0             // 3010 admission-limit busy-retries (same egress)
+	raRetries := 0        // plain-429 Retry-After in-place retries
+	deadTries := 0        // 502/5xx in-place retries (Mac: same query/trace, new request-id)
+	wafVerdicts := 0      // 3012 identity verdicts — the only phase-block proof
+	originHits := 0       // HTTP responses received from origin (distinguishes proxy death from load-block)
+	transportFails := 0   // sendChat transport errors
+	var lastTransportErr error
 	queryID := util.GenerateUUID()
 	traceID := util.GenerateUUID()
 	for swap := 0; swap <= loadSwaps; swap++ {
@@ -486,26 +535,17 @@ func (c *Client) PostMessages(ctx context.Context, jwt, deviceMid string, body [
 		}
 	retry:
 		var proxyURL *url.URL
-		if c.ProfileForAccount != nil {
-			proxyURL = c.ProfileForAccount(deviceMid)
-			if swap > 0 && exclude != nil && proxyURL != nil && proxyURL.String() == exclude.String() {
-				proxyURL = nil // still the dead sid — fall through to sticky
-			}
-		}
-		if proxyURL == nil && c.Sticky != nil {
-			if swap == 0 {
-				proxyURL = c.Sticky.Next()
-			} else {
-				proxyURL = c.Sticky.Rotate(exclude)
-			}
+		if reuse != nil {
+			proxyURL = reuse
+			reuse = nil
+		} else {
+			proxyURL = c.nextChatLine(deviceMid, swap, tried)
 			if proxyURL == nil && swap > 0 {
-				break // nothing left to rotate to
+				break // pool has no line this request has not already tried
 			}
-		} else if proxyURL == nil && swap > 0 {
-			break // no pool: single direct attempt
-		}
-		if proxyURL != nil {
-			exclude = proxyURL
+			if proxyURL != nil {
+				tried[proxyURL.String()] = struct{}{}
+			}
 		}
 		egress := egressLabel(proxyURL)
 
@@ -524,13 +564,16 @@ func (c *Client) PostMessages(ctx context.Context, jwt, deviceMid string, body [
 			if ctx.Err() != nil {
 				return ret(nil, ctx.Err()) // client hung up — no rotation, no strike
 			}
-			// connect-level failure (dead proxy, refused CONNECT): rotate
-			log.Printf("[egress] connect failed via %s — rotating (%d/%d)", egress, swap+1, loadSwaps)
-			if swap == 0 && c.OnEgressFail != nil {
-				c.OnEgressFail(deviceMid, proxyURL)
-			}
+			// transport/connect failure (dead proxy, timeout, TLS, refused CONNECT): rotate
+			transportFails++
+			lastTransportErr = err
+			log.Printf("[egress] connect failed via %s (%v) — rotating (%d/%d)", egress, err, swap+1, loadSwaps)
+			dropChatTransport(proxyURL)
+			c.noteDeadLine(deviceMid, proxyURL)
+			deadTries, busy, raRetries = 0, 0, 0
 			continue
 		}
+		originHits++
 		// load verdict (manager LOAD_CODES semantics): the STATUS comes from
 		// resp.StatusCode, the business code from the body JSON — 3012 (edge)
 		// and 3007 (app captcha check) are different problems.
@@ -543,6 +586,7 @@ func (c *Client) PostMessages(ctx context.Context, jwt, deviceMid string, body [
 			resp.Body.Close()
 			if deadTries < 2 {
 				deadTries++
+				reuse = proxyURL
 				log.Printf("[egress] HTTP %d via %s — retry same query (%d/2)", resp.StatusCode, egress, deadTries)
 				select {
 				case <-ctx.Done():
@@ -551,12 +595,12 @@ func (c *Client) PostMessages(ctx context.Context, jwt, deviceMid string, body [
 				}
 				goto retry
 			}
-			deadTries = 0
+			deadTries, busy, raRetries = 0, 0, 0
 			if c.OnEgressFail != nil {
 				c.OnEgressFail(deviceMid, proxyURL)
 			}
 			if swap == loadSwaps {
-				log.Printf("[egress] HTTP %d via %s — every egress blocked (%d/%d)", resp.StatusCode, egress, swap+1, loadSwaps)
+				log.Printf("[egress] HTTP %d via %s — every egress blocked (%d/%d)", resp.StatusCode, egress, swap+1, loadSwaps+1)
 				return ret(nil, ErrLoadBlocked)
 			}
 			log.Printf("[egress] HTTP %d via %s — rotating sid (%d/%d)", resp.StatusCode, egress, swap+1, loadSwaps)
@@ -578,6 +622,7 @@ func (c *Client) PostMessages(ctx context.Context, jwt, deviceMid string, body [
 					ra = 120 * time.Second
 				}
 				resp.Body.Close()
+				reuse = proxyURL
 				log.Printf("[egress] 429 via %s — Retry-After %s (%d/5)", egress, ra, raRetries)
 				select {
 				case <-ctx.Done():
@@ -593,6 +638,7 @@ func (c *Client) PostMessages(ctx context.Context, jwt, deviceMid string, body [
 		if perr == nil && IsAdmissionLimit(resp.StatusCode, head) && busy < 2 {
 			resp.Body.Close()
 			busy++
+			reuse = proxyURL
 			log.Printf("[egress] 3010 admission limit via %s — busy-retry in %ds (%d/2)", egress, busy, busy)
 			select {
 			case <-ctx.Done():
@@ -633,9 +679,13 @@ func (c *Client) PostMessages(ctx context.Context, jwt, deviceMid string, body [
 				return ret(nil, ErrPhaseBlocked)
 			}
 			if swap == loadSwaps {
-				log.Printf("[egress] load verdict (HTTP %d code %d) via %s — every egress blocked (%d/%d)", resp.StatusCode, originJSONCode(head), egress, swap+1, loadSwaps)
+				log.Printf("[egress] load verdict (HTTP %d code %d) via %s — every egress blocked (%d/%d)", resp.StatusCode, originJSONCode(head), egress, swap+1, loadSwaps+1)
 				return ret(nil, ErrLoadBlocked)
 			}
+			if originJSONCode(head) != 3012 {
+				c.noteDeadLine(deviceMid, proxyURL)
+			}
+			deadTries, busy, raRetries = 0, 0, 0
 			log.Printf("[egress] load verdict (HTTP %d code %d) via %s — retrying (%d/%d)", resp.StatusCode, originJSONCode(head), egress, swap+1, loadSwaps)
 			// IDE cadence: a short pause keeps us from hammering mid-rotation.
 			select {
@@ -645,24 +695,20 @@ func (c *Client) PostMessages(ctx context.Context, jwt, deviceMid string, body [
 			}
 			continue
 		}
-		// leftover 429 (no Retry-After, unknown body code): never pass
-		// through — rotate like a load throttle, gateway switches accounts
+		// leftover 429 (no Retry-After, e.g. 3008 "Too many requests in progress"):
+		// the line reached origin, so it is not dead. Switch account immediately
+		// WITHOUT ErrLoadBlocked / RiskStrike — this is transient concurrency, not
+		// a dead egress or WAF flag.
 		if resp.StatusCode == http.StatusTooManyRequests {
+			log.Printf("[egress] 429 (code %d) via %s — account switch: %s", originJSONCode(head), egress, BodySnip(head, 80))
 			resp.Body.Close()
-			if swap == loadSwaps {
-				log.Printf("[egress] 429 via %s — every egress blocked (%d/%d)", egress, swap+1, loadSwaps)
-				return ret(nil, ErrLoadBlocked)
-			}
-			log.Printf("[egress] 429 via %s — retrying (%d/%d)", egress, swap+1, loadSwaps)
-			select {
-			case <-ctx.Done():
-				return ret(nil, ctx.Err())
-			case <-time.After(time.Second):
-			}
-			continue
+			return ret(nil, ErrRateLimited)
 		}
 		resp.Body = reattach(head, rest)
 		return ret(resp, nil)
+	}
+	if originHits == 0 && transportFails > 0 {
+		return ret(nil, fmt.Errorf("%w: %v", ErrEgressFailed, lastTransportErr))
 	}
 	return ret(nil, ErrLoadBlocked)
 }

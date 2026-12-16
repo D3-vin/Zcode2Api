@@ -108,6 +108,19 @@ func (d *orderedDoc) Get(key string) (any, bool) {
 	return v, ok
 }
 
+func (d *orderedDoc) Delete(key string) {
+	if _, ok := d.vals[key]; !ok {
+		return
+	}
+	delete(d.vals, key)
+	for i, k := range d.keys {
+		if k == key {
+			d.keys = append(d.keys[:i], d.keys[i+1:]...)
+			return
+		}
+	}
+}
+
 type jsonSeparators struct {
 	item string // between elements
 	kv   string // between key and value

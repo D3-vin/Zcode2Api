@@ -207,14 +207,15 @@ func (s *Server) forEachAccount(accs []store.Account, workers int, fn func(store
 }
 
 func (s *Server) refreshAllBilling() (checked, dropped int) {
-	return s.refreshAllBillingOrder(false, nil)
+	return s.refreshAllBillingOrder(false, "", nil)
 }
 
-func (s *Server) refreshAllBillingOrder(newest bool, tick func(done, total int, id int64, ok bool, detail string)) (checked, dropped int) {
+func (s *Server) refreshAllBillingOrder(newest bool, tab string, tick func(done, total int, id int64, ok bool, detail string)) (checked, dropped int) {
 	accs, err := s.store.Accounts()
 	if err != nil {
 		return 0, 0
 	}
+	accs = filterTab(accs, tab)
 	if newest {
 		reverseAccounts(accs)
 	}
@@ -233,7 +234,7 @@ func (s *Server) refreshAllBillingOrder(newest bool, tick func(done, total int, 
 	if newest {
 		order = "newest-first"
 	}
-	log.Printf("[billing] refresh start accounts=%d workers=%d %s", len(accs), n, order)
+	log.Printf("[billing] refresh start accounts=%d workers=%d %s tab=%s", len(accs), n, order, tabLabel(tab))
 	total := len(accs)
 	if tick != nil {
 		tick(0, total, 0, true, "")
@@ -287,7 +288,7 @@ func (s *Server) refreshAllBillingOrder(newest bool, tick func(done, total int, 
 	return int(nChk.Load()), dropped
 }
 
-func (s *Server) pickExcept(model string, skip map[int64]bool) (*store.Account, error) {
+func (s *Server) pickExcept(model string, skip map[int64]bool, need int) (*store.Account, error) {
 	accs, err := s.store.Accounts()
 	if err != nil {
 		return nil, err
@@ -330,6 +331,12 @@ func (s *Server) pickExcept(model string, skip map[int64]bool) (*store.Account, 
 				// quota exhausted — dead until the period reset
 				s.store.MarkDead(a.ID, mkey, upstream.DeadUntilUnix(ents, model))
 				return false
+			}
+			if need > 0 {
+				if rem, known := upstream.SpendableRemaining(ents, model); known && rem < need {
+					log.Printf("[pool] #%d %s remaining %d < ~%d — skip", a.ID, model, rem, need)
+					return false
+				}
 			}
 		}
 		return true
@@ -487,6 +494,55 @@ func (s *Server) rebuildCatalogFromStore() {
 	if n > 0 {
 		log.Printf("[pool] catalog rebuilt from %d stored snapshots", n)
 	}
+}
+
+// accountTab matches the dashboard chips: a stored status wins, then an
+// open cooldown, then a fully spent plan, then the single home account.
+func accountTab(a store.Account, now int64) string {
+	if a.Status != "" {
+		return a.Status
+	}
+	if a.CoolingUntil > now {
+		return "cooling"
+	}
+	ents := entitlementsOf(a)
+	if len(ents) > 0 {
+		spent := true
+		for _, e := range ents {
+			if upstream.AsInt(e["remaining"]) > 0 {
+				spent = false
+				break
+			}
+		}
+		if spent {
+			return "exhausted"
+		}
+	}
+	if a.Active {
+		return "active"
+	}
+	return "standby"
+}
+
+func filterTab(accs []store.Account, tab string) []store.Account {
+	if tab == "" || tab == "all" {
+		return accs
+	}
+	now := time.Now().Unix()
+	out := make([]store.Account, 0, len(accs))
+	for _, a := range accs {
+		if accountTab(a, now) == tab {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func tabLabel(tab string) string {
+	if tab == "" {
+		return "all"
+	}
+	return tab
 }
 
 func entitlementsOf(a store.Account) []map[string]any {

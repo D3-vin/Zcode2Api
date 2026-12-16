@@ -17,6 +17,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/accounts/add", s.withAuth(s.apiAccountsAdd))
 	mux.HandleFunc("/api/accounts/remove", s.withAuth(s.apiAccountsRemove))
 	mux.HandleFunc("/api/accounts/delete-expired", s.withAuth(s.apiAccountsDeleteExpired))
+	mux.HandleFunc("/api/accounts/delete-status", s.withAuth(s.apiAccountsDeleteStatus))
 	mux.HandleFunc("/api/accounts/select", s.withAuth(s.apiAccountsSelect))
 	mux.HandleFunc("/api/accounts/import", s.withAuth(s.apiAccountsImport))
 	mux.HandleFunc("/api/quota/refresh", s.withAuth(s.apiQuotaRefresh))

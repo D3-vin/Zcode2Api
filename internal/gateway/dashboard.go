@@ -59,6 +59,12 @@ func (s *Server) apiStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) accountsJSON() []map[string]any {
 	accs, _ := s.store.Accounts()
+	s.mu.Lock()
+	busy := make(map[int64]int, len(s.busy))
+	for id, n := range s.busy {
+		busy[id] = n
+	}
+	s.mu.Unlock()
 	out := make([]map[string]any, 0, len(accs))
 	for _, a := range accs {
 		ents := entitlementsOf(a)
@@ -67,6 +73,7 @@ func (s *Server) accountsJSON() []map[string]any {
 			"jwt":             maskJWT(a.JWT),
 			"label":           a.Label,
 			"active":          a.Active,
+			"busy":            busy[a.ID],
 			"status":          a.Status,
 			"plan":            a.PlanName,
 			"expires_at":      a.ExpiresAt,
@@ -247,7 +254,29 @@ func (s *Server) apiAccountsDeleteExpired(w http.ResponseWriter, r *http.Request
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	n, err := s.store.DeleteExpired()
+	s.deleteAccounts(w, "expired")
+}
+
+func (s *Server) apiAccountsDeleteStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Status string `json:"status"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	s.deleteAccounts(w, body.Status)
+}
+
+func (s *Server) deleteAccounts(w http.ResponseWriter, status string) {
+	var n int64
+	var err error
+	if status == "cooling" {
+		n, err = s.store.DeleteCooling(time.Now().Unix())
+	} else {
+		n, err = s.store.DeleteByStatus(status)
+	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -324,7 +353,8 @@ func (s *Server) apiAccountsClaimAll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Newest bool `json:"newest"`
+		Newest bool   `json:"newest"`
+		Tab    string `json:"tab"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	accs, err := s.store.Accounts()
@@ -332,6 +362,7 @@ func (s *Server) apiAccountsClaimAll(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"error": err.Error()})
 		return
 	}
+	accs = filterTab(accs, body.Tab)
 	if body.Newest {
 		reverseAccounts(accs)
 	}
@@ -357,7 +388,7 @@ func (s *Server) apiAccountsClaimAll(w http.ResponseWriter, r *http.Request) {
 	if body.Newest {
 		order = "newest-first"
 	}
-	log.Printf("[claim] all start accounts=%d workers=%d %s", len(work), n, order)
+	log.Printf("[claim] all start accounts=%d workers=%d %s tab=%s", len(work), n, order, tabLabel(body.Tab))
 	emit := beginNDJSON(w)
 	emit(massEvt{Event: "start", Kind: "claim", Total: len(work)})
 	var nDone atomic.Int32
@@ -435,12 +466,13 @@ func logClaim(kind string, id int64, jwt, claimed, problems string) {
 
 func (s *Server) apiQuotaRefresh(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Newest bool `json:"newest"`
+		Newest bool   `json:"newest"`
+		Tab    string `json:"tab"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	emit := beginNDJSON(w)
 	emit(massEvt{Event: "start", Kind: "check"})
-	checked, dropped := s.refreshAllBillingOrder(body.Newest, func(done, total int, id int64, ok bool, detail string) {
+	checked, dropped := s.refreshAllBillingOrder(body.Newest, body.Tab, func(done, total int, id int64, ok bool, detail string) {
 		label := ""
 		if id != 0 {
 			label = clip(fmt.Sprintf("#%d %s", id, detail), 96)

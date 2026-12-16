@@ -34,9 +34,9 @@
     <div class="page-actions">
       <button class="page-action-btn" onclick="doImport()"><svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>Import</button>
       <button class="page-action-btn" onclick="doExport()"><svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>Export</button>
-      <button class="page-action-btn" title="Claim all: preview billing and claim every plan the origin offers, per account" onclick="claimAll(this)"><svg viewBox="0 0 24 24"><polyline points="20 12 20 22 4 22 4 12"/><rect x="2" y="7" width="20" height="5"/><line x1="12" y1="22" x2="12" y2="7"/><path d="M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7z"/><path d="M12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"/></svg>Claim all</button>
-      <button class="page-action-btn" onclick="refreshAll(this)"><svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>Refresh quotas</button>
-      <button class="page-action-btn page-action-btn-danger" id="btn-del-expired" style="display:none" onclick="deleteExpired(this)"><svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>Delete expired</button>
+      <button class="page-action-btn" title="Claim offered plans for accounts on the open tab" onclick="claimAll(this)"><svg viewBox="0 0 24 24"><polyline points="20 12 20 22 4 22 4 12"/><rect x="2" y="7" width="20" height="5"/><line x1="12" y1="22" x2="12" y2="7"/><path d="M12 7H7.5a2.5 2.5 0 0 1 0-5C11 2 12 7 12 7z"/><path d="M12 7h4.5a2.5 2.5 0 0 0 0-5C13 2 12 7 12 7z"/></svg>Claim all</button>
+      <button class="page-action-btn" title="Refresh quotas for accounts on the open tab" onclick="refreshAll(this)"><svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>Refresh quotas</button>
+      <button class="page-action-btn page-action-btn-danger" id="btn-del-tab" style="display:none" onclick="deleteTab(this)"><svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg><span id="btn-del-label">Delete</span></button>
       <button class="page-action-btn page-action-btn-primary" onclick="openModal('modal-add')"><svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>Add</button>
     </div>
   </div>
@@ -130,7 +130,7 @@
 <input type="file" id="import-file" accept=".json,.txt,text/plain" style="display:none" onchange="onImportFile(this)">
 <div class="toast-container" id="toasts"></div>
 
-<script src="/app.js?v=1.1.0"></script>
+<script src="/app.js?v=1.1.1"></script>
 <script>
 const PAGE = 'accounts';
 let ACCOUNTS = [], PROFILES = [], EDIT_ID = 0, curFilter = 'all';
@@ -182,11 +182,15 @@ function setFilter(f, btn) {
   renderRows();
 }
 function showMoreAccts() { acctLimit += ACCT_PAGE; renderRows(); }
+const DEL_TABS = { expired: 'expired', revoked: 'revoked', disabled: 'disabled', cooling: 'cooling' };
 function syncExpiredBtn() {
-  const btn = document.getElementById('btn-del-expired');
+  const btn = document.getElementById('btn-del-tab');
+  const label = document.getElementById('btn-del-label');
   if (!btn) return;
-  const n = ACCOUNTS.filter(a => displayStatus(a) === 'expired').length;
-  btn.style.display = (curFilter === 'expired' && n > 0) ? 'inline-flex' : 'none';
+  const kind = DEL_TABS[curFilter];
+  const n = kind ? ACCOUNTS.filter(a => displayStatus(a) === kind).length : 0;
+  btn.style.display = (kind && n > 0) ? 'inline-flex' : 'none';
+  if (label && kind) label.textContent = 'Delete ' + kind;
 }
 
 function renderRows() {
@@ -213,7 +217,7 @@ function renderRows() {
         <div class="cell cred">
           <div style="min-width:0"><div class="acct-name"><span class="nm">${a.label || 'account #' + a.id}</span><span class="tier-b tier-plan">${a.plan || 'no plan'}</span></div>
           <div class="cred-sub">${a.jwt} · JWT</div></div></div>
-        <div class="cell">${badge(st)}</div>
+        <div class="cell">${badge(st)}${a.busy ? '<div class="cell-sub">in flight' + (a.busy > 1 ? ' ×' + a.busy : '') + '</div>' : ''}</div>
         <div class="cell"><span class="cell-sub" style="font-family:var(--mono)">${a.risk_strikes || 0} / 3</span></div>
         <div class="cell">${quota}</div>
         <div class="cell acct-actions">
@@ -231,7 +235,7 @@ function renderRows() {
 }
 function badge(s) { const m = { active:'Active', standby:'Standby', exhausted:'Exhausted', cooling:'Cooling', revoked:'Revoked', expired:'Expired', disabled:'Disabled' }; return `<span class="badge badge-${s}">${m[s] || s}</span>`; }
 
-async function claimAll(btn) { spinBtn(btn); try { await postProgress('/api/accounts/claim-all', { newest: acctSortDir < 0 }, 'Claim'); await refreshAccounts(); toast('Claim finished', 'ok'); } catch (e) { toast('Claim failed: ' + (e && e.message ? e.message : e), 'err'); } }
+async function claimAll(btn) { spinBtn(btn); try { await postProgress('/api/accounts/claim-all', { newest: acctSortDir < 0, tab: curFilter }, 'Claim'); await refreshAccounts(); toast('Claim finished', 'ok'); } catch (e) { toast('Claim failed: ' + (e && e.message ? e.message : e), 'err'); } }
 async function claimOne(id) { jobShow('Claim', 1); jobTick({ done: 0, total: 1, detail: '#' + id + ' in flight…' }); try { const d = await post('/api/accounts/claim-one', { id }); jobTick({ done: 1, total: 1, detail: d.claim || 'done' }); await refreshAccounts(); toast(d.claim || 'Done', 'ok'); } finally { setTimeout(jobHide, 700); } }
 async function refreshAccounts() {
   try {
@@ -243,16 +247,18 @@ async function refreshAccounts() {
 }
 async function selectAccount(id) { await post('/api/accounts/select', { id }); await refreshAccounts(); toast('Account #' + id + ' is now active', 'ok'); }
 async function refreshOne(id) { jobShow('Check', 1); jobTick({ done: 0, total: 1, detail: '#' + id + ' in flight…' }); try { await post('/api/accounts/refresh', { id }); jobTick({ done: 1, total: 1, detail: 'done' }); await refreshAccounts(); } finally { setTimeout(jobHide, 700); } }
-async function refreshAll(btn) { if (btn) spinBtn(btn); await postProgress('/api/quota/refresh', { newest: acctSortDir < 0 }, 'Check'); await refreshAccounts(); }
+async function refreshAll(btn) { if (btn) spinBtn(btn); await postProgress('/api/quota/refresh', { newest: acctSortDir < 0, tab: curFilter }, 'Check'); await refreshAccounts(); }
 async function toggleAccount(id, enabled) { await post('/api/accounts/toggle', { id, enabled }); await refreshAccounts(); }
-async function delAccount(id) { if (!confirm('Delete this account?')) return; await post('/api/accounts/remove', { id }); await refreshAccounts(); }
-async function deleteExpired() {
-  const n = ACCOUNTS.filter(a => displayStatus(a) === 'expired').length;
+async function delAccount(id) { if (!await askConfirm('Delete this account? This cannot be undone.')) return; await post('/api/accounts/remove', { id }); await refreshAccounts(); }
+async function deleteTab() {
+  const kind = DEL_TABS[curFilter];
+  if (!kind) return;
+  const n = ACCOUNTS.filter(a => displayStatus(a) === kind).length;
   if (!n) return;
-  if (!confirm('Delete ' + n + ' expired account' + (n === 1 ? '' : 's') + '? This cannot be undone.')) return;
-  const d = await post('/api/accounts/delete-expired', {});
+  if (!await askConfirm('Delete ' + n + ' ' + kind + ' account' + (n === 1 ? '' : 's') + '? This cannot be undone.')) return;
+  const d = await post('/api/accounts/delete-status', { status: kind });
   await refreshAccounts();
-  toast('Deleted ' + (d && d.deleted != null ? d.deleted : n) + ' expired', 'ok');
+  toast('Deleted ' + (d && d.deleted != null ? d.deleted : n) + ' ' + kind, 'ok');
 }
 function doExport() { j('/api/accounts/export').then(d => {
   const blob = new Blob([JSON.stringify(d, null, 2)], { type: 'application/json' });
