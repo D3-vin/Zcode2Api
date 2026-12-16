@@ -502,6 +502,22 @@ func (c *Client) noteDeadLine(mid string, u *url.URL) {
 	}
 }
 
+// isMidFlightDrop reports transport errors that happen AFTER the request has
+// already been sent to origin (response-header timeout or mid-stream EOF, as
+// opposed to TCP dial / proxyconnect / TLS handshake failures). Retrying the
+// same account immediately after a mid-flight drop hits origin's 429/3008
+// ("Too many requests in progress") because origin still holds the slot — so
+// PostMessages switches accounts immediately (without RiskStrike).
+func isMidFlightDrop(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return !strings.Contains(err.Error(), "proxyconnect")
+	}
+	return strings.Contains(err.Error(), "timeout awaiting response headers")
+}
+
 // PostMessages sends one chat request: up to LOAD_SWAPS+1 egress attempts
 // (sticky proxy, rotating on load verdicts and dead proxies), a fresh
 // single-use captcha param per attempt (minted direct from this host).
@@ -567,9 +583,17 @@ func (c *Client) PostMessages(ctx context.Context, jwt, deviceMid string, body [
 			// transport/connect failure (dead proxy, timeout, TLS, refused CONNECT): rotate
 			transportFails++
 			lastTransportErr = err
-			log.Printf("[egress] connect failed via %s (%v) — rotating (%d/%d)", egress, err, swap+1, loadSwaps)
+			midFlight := isMidFlightDrop(err)
+			if midFlight {
+				log.Printf("[egress] mid-flight drop via %s (%v) — switching account", egress, err)
+			} else {
+				log.Printf("[egress] connect failed via %s (%v) — rotating (%d/%d)", egress, err, swap+1, loadSwaps)
+			}
 			dropChatTransport(proxyURL)
 			c.noteDeadLine(deviceMid, proxyURL)
+			if midFlight {
+				return ret(nil, fmt.Errorf("%w: %v", ErrEgressFailed, err))
+			}
 			deadTries, busy, raRetries = 0, 0, 0
 			continue
 		}

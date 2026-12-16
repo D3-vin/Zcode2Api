@@ -20,7 +20,7 @@ var (
 	OriginBaseURL  = "https://zcode.z.ai"
 	ClientVersion  = "4.2.0"
 	// platform gates plan offers by client version (empirically proven split).
-	BillingClientVersion = "4.2.0"
+	BillingClientVersion = "4.2.1"
 	DefaultModelID       = "GLM-5.4"
 	ClientPlatform       = "darwin-x64"
 	ClientOSCategory     = "macos"
