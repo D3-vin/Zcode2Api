@@ -18,7 +18,7 @@ var (
 	AccountsDBPath = "data/accounts.db"
 	KeysFilePath   = env("ZCODE_KEYS", "tokens.txt")
 	OriginBaseURL  = "https://zcode.z.ai"
-	ClientVersion  = "4.2.0"
+	ClientVersion  = "4.2.1"
 	// platform gates plan offers by client version (empirically proven split).
 	BillingClientVersion = "4.2.1"
 	DefaultModelID       = "GLM-5.4"
@@ -26,8 +26,36 @@ var (
 	ClientOSCategory     = "macos"
 	ClientTimezone       = "Europe/Berlin"
 	BillingOSVersion     = "Darwin Kernel Version 21.6.0: Mon Jun 24 00:56:10 PDT 2024; root:xnu-8020.240.18.709.2~1/RELEASE_X86_64"
-	ChatOSVersion        = "21.6.0"
-	ChatUASuffix         = " ai-sdk/provider-utils/4.0.27 runtime/node.js/24"
+	ChatOSVersion        = "25.1.0"
+	ChatUASuffix         = " ai-sdk/anthropic/3.0.81"
+	// OfficialProfile (OFFICIAL_PROFILE=1) sends the official ZCode wire shape:
+	// system identity blocks, client system as user <system-reminder>,
+	// adaptive/effort or 4.2.1 enabled/effort, 128k max_tokens, normalized
+	// cache_control, and no unconditional mid-conversation anthropic-beta.
+	OfficialProfile = true
+	// Official421 flips the profile to the ZCode 4.2.1 observed wire:
+	// MCS harness wording (supported by api.z.ai via providerSiteRules),
+	// thinking.type=enabled + output_config.effort, ClientVersion 4.2.1,
+	// and 128k max_tokens for GLM-5.4/5.3/5.3-Flash/5.2. OFFICIAL_421=0
+	// restores the legacy 4.2.0 profile (non-MCS wording, adaptive thinking,
+	// ClientVersion 4.2.0) for immediate rollback.
+	Official421 = true
+	// OfficialMetaContext (OFFICIAL_META_CONTEXT=1) prepends the 4.2.1
+	// meta_user <system-reminder> environment/model/date context block.
+	// Off by default: the values are proxy-side guesses and only needed for
+	// strict fingerprint parity experiments.
+	OfficialMetaContext = false
+	// ToolMapMode (TOOL_MAP=off|names|auto|full) enables the bidirectional
+	// tool-contract mapper. Off by default (exact legacy pass-through).
+	//   off   — no tool mapping (default, rollback-safe)
+	//   names — map known client tool aliases to official names + descriptions,
+	//           keep the client's input_schema and arguments untouched
+	//   auto  — full official 4.2.1 contract when the client schema is
+	//           compatible (required fields coverable), fallback to names for
+	//           exact official names, otherwise leave the tool untouched
+	//   full  — same guarded full substitution as auto (incompatible tools are
+	//           never broken; they are left untouched)
+	ToolMapMode = "off"
 )
 
 type Config struct {
@@ -52,6 +80,7 @@ type Config struct {
 	RiskCooldown   time.Duration // RISK_COOLDOWN: bench after a 3012 phase block
 	LoadCooldown   time.Duration // LOAD_COOLDOWN: bench after the 3rd load-block (0 = strikes only)
 	PrecheckBench  time.Duration // PRECHECK_BENCH: chat-health sweep bench for 3012 accounts
+	PrecheckBurst  int           // PRECHECK_BURST: accounts per boot/event precheck sweep (default 10)
 	RequestHold    time.Duration // REQUEST_HOLD: hold a client request while the walk retries (0 = fail fast)
 	ChatDump       string        // CHAT_DUMP: append full client+origin bodies (empty = off)
 }
@@ -79,6 +108,7 @@ func LoadConfig() Config {
 		RiskCooldown:   6 * time.Hour,
 		LoadCooldown:   30 * time.Minute,
 		PrecheckBench:  12 * time.Hour,
+		PrecheckBurst:  10,
 		RequestHold:    10 * time.Minute,
 		ChatDump:       strings.TrimSpace(env("CHAT_DUMP", "")),
 	}
@@ -153,6 +183,66 @@ func LoadConfig() Config {
 		if d := envDuration(v); d > 0 {
 			c.PrecheckBench = d
 		}
+	}
+	if v := os.Getenv("PRECHECK_BURST"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			c.PrecheckBurst = n
+		}
+	}
+	// ZCode 4.2.0 fingerprint knobs: official clients send the host timezone
+	// (Intl) and os.release(); keep them env-overridable for per-proxy regions.
+	if v := strings.TrimSpace(os.Getenv("CLIENT_TIMEZONE")); v != "" {
+		ClientTimezone = v
+	}
+	if v := strings.TrimSpace(os.Getenv("CLIENT_OS_VERSION")); v != "" {
+		ChatOSVersion = v
+	}
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("OFFICIAL_PROFILE"))); v != "" {
+		switch v {
+		case "0", "false", "off", "no":
+			OfficialProfile = false
+		case "1", "true", "on", "yes":
+			OfficialProfile = true
+		}
+	}
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("OFFICIAL_421"))); v != "" {
+		switch v {
+		case "0", "false", "off", "no":
+			Official421 = false
+		case "1", "true", "on", "yes":
+			Official421 = true
+		}
+	}
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("OFFICIAL_META_CONTEXT"))); v != "" {
+		switch v {
+		case "0", "false", "off", "no":
+			OfficialMetaContext = false
+		case "1", "true", "on", "yes":
+			OfficialMetaContext = true
+		}
+	}
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("TOOL_MAP"))); v != "" {
+		switch v {
+		case "off", "0", "false", "no", "none":
+			ToolMapMode = "off"
+		case "names", "name":
+			ToolMapMode = "names"
+		case "auto":
+			ToolMapMode = "auto"
+		case "full", "1", "true", "on", "yes":
+			ToolMapMode = "full"
+		default:
+			ToolMapMode = "off"
+		}
+	}
+	// ZCODE_CLIENT_VERSION overrides the chat User-Agent / X-ZCode-App-Version.
+	// Without an explicit override, OFFICIAL_421=0 restores 4.2.0.
+	if v := strings.TrimSpace(os.Getenv("ZCODE_CLIENT_VERSION")); v != "" {
+		ClientVersion = v
+	} else if Official421 {
+		ClientVersion = "4.2.1"
+	} else {
+		ClientVersion = "4.2.0"
 	}
 	// REQUEST_HOLD: when every account fails, keep the client request open
 	// and re-walk until an account recovers (the client never sees the 529);

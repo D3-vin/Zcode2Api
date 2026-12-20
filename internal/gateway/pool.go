@@ -143,12 +143,13 @@ func NewServer(cfg config.Config) (*Server, error) {
 	s.autoClaim = s.store.Setting("auto_claim", "1") != "0"
 
 	s.up = &upstream.Client{
-		Cfg:               cfg,
-		Captcha:           s.captcha,
-		Sticky:            s.sticky,  // chat failover: shared rotation when a bound line dies
-		Pool:              s.proxies, // billing family: round-robin spread
-		ProfileForAccount: s.profileForAccountMid,
-		OnEgressFail:      s.rebindAccountLine,
+		Cfg:                cfg,
+		Captcha:            s.captcha,
+		Sticky:             s.sticky,  // chat failover: shared rotation when a bound line dies
+		Pool:               s.proxies, // billing family: round-robin spread
+		ProfileForAccount:  s.profileForAccountMid,
+		TimezoneForAccount: s.timezoneForAccountMid,
+		OnEgressFail:       s.rebindAccountLine,
 	}
 	return s, nil
 }

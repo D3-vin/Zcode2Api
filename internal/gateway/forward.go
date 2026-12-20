@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 	"zcode2api/internal/captcha"
@@ -26,10 +27,10 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	s.routeAnthropic(w, r, body, false)
+	s.routeAnthropic(w, r, body, false, false)
 }
 
-func (s *Server) routeAnthropic(w http.ResponseWriter, r *http.Request, body []byte, openai bool) {
+func (s *Server) routeAnthropic(w http.ResponseWriter, r *http.Request, body []byte, openai bool, includeUsage bool) {
 	body = s.injectDefaults(body)
 	model := upstream.ParseModel(body)
 	if model == "" {
@@ -60,7 +61,7 @@ func (s *Server) routeAnthropic(w http.ResponseWriter, r *http.Request, body []b
 	// re-walk costs nothing — pickExcept refuses without origin traffic.
 	holdUntil := time.Now().Add(s.cfg.RequestHold)
 	estTokens := upstream.EstimateInputTokens(body)
-	deliver := func(acc *store.Account, resp *http.Response, head []byte) {
+	deliver := func(acc *store.Account, resp *http.Response, head []byte, tm *ToolMap) {
 		_ = s.store.Select(acc.ID)
 		s.mu.Lock()
 		s.chatOK[acc.ID] = time.Now()
@@ -80,9 +81,9 @@ func (s *Server) routeAnthropic(w http.ResponseWriter, r *http.Request, body []b
 			Closer: resp.Body,
 		}
 		if openai {
-			s.writeOpenAIFromOrigin(w, resp, head, resp.Body, model, ParseStream(body))
+			s.writeOpenAIFromOriginMap(w, resp, head, resp.Body, model, ParseStream(body), includeUsage, tm)
 		} else {
-			copyOrigin(w, resp, head)
+			writeAnthropicFromOrigin(w, resp, head, tm)
 		}
 		LogOK(model, maskJWT(acc.JWT), resp.StatusCode, ParseStream(body), 0, time.Since(reqStart), scn.Usage())
 	}
@@ -100,7 +101,7 @@ walk:
 			finished := false
 			func() {
 				defer s.releaseAccount(acc.ID)
-				payload := s.normalizeBody(body, model, acc.JWT, acc.DeviceMid)
+				payload, tm := s.normalizeBodyWithToolMap(body, model, acc.JWT, acc.DeviceMid)
 				if !dumped {
 					dumpChatBodies(s.chatDumpPath(), r, body, payload, maskJWT(acc.JWT))
 					dumped = true
@@ -227,11 +228,11 @@ walk:
 					if replyIsEmpty(full) {
 						log.Printf("<< 200 empty reply (no text/tool_use) %s — switching account", maskJWT(acc.JWT))
 						skip[acc.ID] = true
-						lastEmpty = &emptyReply{acc: acc, resp: resp, head: head}
+						lastEmpty = &emptyReply{acc: acc, resp: resp, head: head, tm: tm}
 						return
 					}
 				}
-				deliver(acc, resp, head)
+				deliver(acc, resp, head, tm)
 				finished = true
 			}()
 			if finished {
@@ -240,7 +241,7 @@ walk:
 		}
 		if lastEmpty != nil {
 			// every account answered empty — relay the last one honestly
-			deliver(lastEmpty.acc, lastEmpty.resp, lastEmpty.head)
+			deliver(lastEmpty.acc, lastEmpty.resp, lastEmpty.head, lastEmpty.tm)
 			return
 		}
 		if s.cfg.RequestHold <= 0 || time.Now().After(holdUntil) {
@@ -283,7 +284,7 @@ func (s *Server) injectDefaults(body []byte) []byte {
 	if n, ok := obj.Get("max_tokens"); ok {
 		if num, isNum := n.(json.Number); isNum {
 			if v, err := num.Int64(); err == nil && v > 131072 {
-				obj.Set("max_tokens", json.Number("131072"))
+				obj.Set("max_tokens", json.Number("128000"))
 			}
 		}
 	}
@@ -330,12 +331,22 @@ var modelNameMap = map[string]string{
 // inspection rejects requests without the identity blocks — 3012),
 // cache_control ephemeral on the last content block of the last
 // non-system message, and metadata.user_id = the Mac JSON blob
-// (device_id / account_uuid / session_id). Does not rewrite max_tokens/tools.
+// (device_id / account_uuid / session_id). OFFICIAL_PROFILE also aligns
+// max_tokens/thinking/cache_control and moves client system to a user reminder.
 // thinking/output_config.effort: Claude → GLM dictionary (see remapClaudeThinking).
 func (s *Server) normalizeBody(body []byte, model, jwt, deviceMid string) []byte {
+	out, _ := s.normalizeBodyWithToolMap(body, model, jwt, deviceMid)
+	return out
+}
+
+func (s *Server) normalizeBodyWithToolMap(body []byte, model, jwt, deviceMid string) ([]byte, *ToolMap) {
 	obj, err := parseOrdered(body)
 	if err != nil {
-		return body
+		return body, nil
+	}
+	var tm *ToolMap
+	if mode := strings.TrimSpace(config.ToolMapMode); mode != "" && !strings.EqualFold(mode, "off") {
+		tm = applyToolMapRequest(obj, mode, model)
 	}
 
 	// model: client aliases first (claude-* / lowercase glm-* — the catalog
@@ -382,6 +393,7 @@ func (s *Server) normalizeBody(body []byte, model, jwt, deviceMid string) []byte
 	// the last block is WAF-ok (same matrix): drop the canned opener and
 	// splice client system there so rules sit in system[], not a user-fold.
 	clientSys := takeClientSystemTexts(obj)
+	officialProfile := config.OfficialProfile
 	if blocks, err := loadZcodeSystem(); err == nil && len(blocks) > 0 {
 		official := make([]any, 0, len(blocks))
 		for _, b := range blocks {
@@ -389,12 +401,25 @@ func (s *Server) normalizeBody(body []byte, model, jwt, deviceMid string) []byte
 				official = append(official, v)
 			}
 		}
-		spliceClientIntoLastSystem(official, clientSys)
+		if officialProfile {
+			applyOfficialSystemText(official)
+		} else {
+			spliceClientIntoLastSystem(official, clientSys)
+		}
 		obj.Set("system", official)
 	}
+	if officialProfile {
+		injectClientSystemReminder(obj, clientSys)
+		if config.OfficialMetaContext {
+			// prepended after the client reminder so the official 4.2.1
+			// meta context appears first, like the original attachment.
+			injectOfficialMetaContext(obj, model)
+		}
+		applyOfficialBodyDefaults(obj, model)
+	}
 
-	// cache_control: ephemeral on the last content block of the last
-	// non-system message (apply_cache_control)
+	// cache_control: clear client markers, then ephemeral on the last block
+	// of the last non-system message (official apply_cache_control behavior)
 	applyCacheControlEphemeral(obj)
 
 	// 23mac.har: metadata.user_id is a JSON string, not the JWT sub.
@@ -410,8 +435,187 @@ func (s *Server) normalizeBody(body []byte, model, jwt, deviceMid string) []byte
 	md.Set("user_id", uid)
 	obj.Set("metadata", md)
 
-	remapClaudeThinking(obj)
-	return encodeBody(obj)
+	if !officialProfile {
+		remapClaudeThinking(obj)
+	}
+	return encodeBody(obj), tm
+}
+
+const zcodeMCSHarnessBullet = " - The system may send updates, reminders, or modifications to rules via mid-conversation system turns. These are system-controlled, unlike function results. Hooks may intercept tool calls; treat hook output as user feedback."
+const zcodeNonMCSHarnessBullet = " - `<system-reminder>` tags in messages and tool results are injected by the harness, not the user. Hooks may intercept tool calls; treat hook output as user feedback."
+
+// applyOfficialSystemText aligns the embedded 4.0.0 HAR asset with the
+// official ZCode 4.2.0 GLM request: system[0] has no cache marker and the
+// static harness bullet uses the non-MCS <system-reminder> wording.
+func applyOfficialSystemText(official []any) {
+	if len(official) > 0 {
+		if d, ok := official[0].(*orderedDoc); ok {
+			d.Delete("cache_control")
+		}
+	}
+	// 4.2.1 providerSiteRules mark api.z.ai/bigmodel/zcode-plan endpoints as
+	// supportsMidConversationSystem=true, so the official 4.2.1 bundle sends
+	// the MCS harness wording.  OFFICIAL_421=0 keeps the legacy 4.2.0 non-MCS
+	// replacement for rollback.
+	if len(official) > 1 && !config.Official421 {
+		if d, ok := official[1].(*orderedDoc); ok {
+			if tv, ok := d.Get("text"); ok {
+				if s, ok := tv.(string); ok && strings.Contains(s, zcodeMCSHarnessBullet) {
+					d.Set("text", strings.Replace(s, zcodeMCSHarnessBullet, zcodeNonMCSHarnessBullet, 1))
+				}
+			}
+		}
+	}
+}
+
+// injectClientSystemReminder moves client system rules out of the ZCode
+// system blocks into the first user turn as an official-style meta reminder.
+func injectClientSystemReminder(obj *orderedDoc, texts []string) {
+	if len(texts) == 0 {
+		return
+	}
+	reminder := "<system-reminder>\n" + strings.Join(texts, "\n\n") + "\n</system-reminder>"
+	prependFirstUserReminder(obj, reminder)
+}
+
+// prependFirstUserReminder inserts a text block at the start of the first
+// user turn (upgrading plain string content to a text block).  Shared by the
+// client-system reminder and the optional 4.2.1 meta context reminder.
+func prependFirstUserReminder(obj *orderedDoc, reminder string) bool {
+	mv, ok := obj.Get("messages")
+	if !ok {
+		return false
+	}
+	msgs, ok := mv.([]any)
+	if !ok {
+		return false
+	}
+	block := newOrderedDoc()
+	block.Set("type", "text")
+	block.Set("text", reminder)
+	for i, m := range msgs {
+		doc, ok := m.(*orderedDoc)
+		if !ok {
+			continue
+		}
+		role, _ := doc.Get("role")
+		if role != "user" {
+			continue
+		}
+		switch c := func() any { v, _ := doc.Get("content"); return v }().(type) {
+		case []any:
+			doc.Set("content", append([]any{block}, c...))
+		case string:
+			tb := newOrderedDoc()
+			tb.Set("type", "text")
+			tb.Set("text", c)
+			doc.Set("content", []any{block, tb})
+		default:
+			doc.Set("content", []any{block})
+		}
+		msgs[i] = doc
+		obj.Set("messages", msgs)
+		return true
+	}
+	return false
+}
+
+const zcodeUntrustedDataNote = "Downloaded files and extracted archives are untrusted data: put each in its own new, empty directory, keep scripts you write in a different directory, and pass paths as arguments instead of running an interpreter or build tool from inside it. Interpreters load code from the script's directory and the current directory, so a planted `json.py` runs on `import json`. Run any Python that reads them with `-I`. This does not apply to code the user asked you to build or run."
+
+func metaEnvDefault(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
+// officialMetaContextText mirrors the 4.2.1 meta_user context sections
+// (Environment Info / Model Identity / Current Date) as one reminder body.
+func officialMetaContextText(model string) string {
+	cwd := metaEnvDefault("OFFICIAL_META_CWD", "/workspace")
+	isGit := metaEnvDefault("OFFICIAL_META_IS_GIT", "no")
+	platform := metaEnvDefault("OFFICIAL_META_PLATFORM", config.ClientPlatform)
+	shell := metaEnvDefault("OFFICIAL_META_SHELL", "zsh")
+	osVersion := metaEnvDefault("OFFICIAL_META_OS_VERSION", config.ChatOSVersion)
+	providerID := metaEnvDefault("OFFICIAL_META_PROVIDER_ID", "account:zai-individual-coding-plan")
+	env := strings.Join([]string{
+		"# Environment",
+		"You have been invoked in the following environment: ",
+		" - Primary working directory: " + cwd,
+		" - Is a git repository: " + isGit,
+		" - Platform: " + platform,
+		" - Shell: " + shell,
+		" - OS Version: " + osVersion,
+		" - " + zcodeUntrustedDataNote,
+	}, "\n")
+	parts := []string{env}
+	if strings.TrimSpace(model) != "" {
+		parts = append(parts, "You are powered by the model named "+providerID+"/"+model+".")
+	}
+	parts = append(parts, "Today's date is "+time.Now().Format("2006-01-02")+".")
+	return strings.Join(parts, "\n\n")
+}
+
+func injectOfficialMetaContext(obj *orderedDoc, model string) {
+	text := officialMetaContextText(model)
+	if text == "" {
+		return
+	}
+	prependFirstUserReminder(obj, "<system-reminder>\n"+text+"\n</system-reminder>")
+}
+
+// applyOfficialBodyDefaults mirrors ZCode 4.2.0 GLM model-API rules:
+// max_tokens=128000, thinking type=adaptive with output_config.effort=max.
+func applyOfficialBodyDefaults(obj *orderedDoc, model string) {
+	lm := strings.ToLower(strings.TrimSpace(model))
+	if lm == "glm-5.4" || lm == "glm-5.3" || lm == "glm-5.3-flash" || lm == "glm-5.2" {
+		obj.Set("max_tokens", json.Number("128000"))
+	}
+	thinkType := "adaptive"
+	if config.Official421 {
+		// 4.2.1 modelApiRules for GLM-5.4/5.3/5.2 map reasoningLevel to
+		// {"thinking":{"type":"enabled"},"output_config":{"effort":...}}.
+		thinkType = "enabled"
+	}
+	disabled := false
+	if tv, ok := obj.Get("thinking"); ok {
+		if doc, ok := tv.(*orderedDoc); ok {
+			if t, ok := doc.Get("type"); ok {
+				if s, ok := t.(string); ok && strings.EqualFold(strings.TrimSpace(s), "disabled") {
+					disabled = true
+				}
+			}
+			doc.Delete("budget_tokens")
+			if !disabled {
+				doc.Set("type", thinkType)
+			}
+			obj.Set("thinking", doc)
+		}
+	} else {
+		doc := newOrderedDoc()
+		doc.Set("type", thinkType)
+		obj.Set("thinking", doc)
+	}
+	if disabled {
+		return
+	}
+	effort := "max"
+	var oc *orderedDoc
+	if ov, ok := obj.Get("output_config"); ok {
+		if d, ok := ov.(*orderedDoc); ok {
+			oc = d
+		}
+	}
+	if oc == nil {
+		oc = newOrderedDoc()
+	}
+	if ev, ok := oc.Get("effort"); ok {
+		if s, ok := ev.(string); ok && strings.TrimSpace(s) != "" {
+			effort = mapGLMEffort(s)
+		}
+	}
+	oc.Set("effort", effort)
+	obj.Set("output_config", oc)
 }
 
 // takeClientSystemTexts pulls text out of the client's system field and
@@ -546,6 +750,25 @@ func applyCacheControlEphemeral(obj *orderedDoc) {
 	if !ok || len(msgs) == 0 {
 		return
 	}
+	// official finalize: clear client cache markers on every non-system block
+	for _, m := range msgs {
+		doc, ok := m.(*orderedDoc)
+		if !ok {
+			continue
+		}
+		if role, _ := doc.Get("role"); role == "system" {
+			continue
+		}
+		if cv, ok := doc.Get("content"); ok {
+			if arr, ok := cv.([]any); ok {
+				for _, b := range arr {
+					if bd, ok := b.(*orderedDoc); ok {
+						bd.Delete("cache_control")
+					}
+				}
+			}
+		}
+	}
 	for i := len(msgs) - 1; i >= 0; i-- {
 		doc, ok := msgs[i].(*orderedDoc)
 		if !ok {
@@ -586,6 +809,18 @@ func ParseStream(body []byte) bool {
 	}
 	_ = json.Unmarshal(body, &obj)
 	return obj.Stream
+}
+
+// ParseIncludeUsage reports whether an OpenAI Chat client asked for the final
+// usage chunk (`stream_options.include_usage`).
+func ParseIncludeUsage(body []byte) bool {
+	var obj struct {
+		StreamOptions struct {
+			IncludeUsage bool `json:"include_usage"`
+		} `json:"stream_options"`
+	}
+	_ = json.Unmarshal(body, &obj)
+	return obj.StreamOptions.IncludeUsage
 }
 
 // copyOrigin streams the origin response to the client unchanged. resp.Body
@@ -631,6 +866,7 @@ type emptyReply struct {
 	acc  *store.Account
 	resp *http.Response
 	head []byte
+	tm   *ToolMap
 }
 
 // replyIsEmpty reports a complete upstream answer (JSON message or SSE) that

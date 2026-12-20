@@ -30,6 +30,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -60,7 +63,62 @@ func NewNodeSolver(cfg config.Config) *NodeSolver {
 	return &NodeSolver{cfg: cfg, mintSem: make(chan struct{}, n), minters: n}
 }
 
-func (n *NodeSolver) nodePath() string { return "node" }
+// nodePath resolves a working Node >= 22 (happy-dom v20 is ESM and needs
+// require(esm) support). The PATH `node` is often a wrapper from a desktop
+// app pointing at a stale AppImage mount, so prefer explicit env / nvm / opt.
+var nodeVerRe = regexp.MustCompile(`v(\d+)\.(\d+)\.(\d+)`)
+
+func (n *NodeSolver) nodePath() string {
+	if p := strings.TrimSpace(os.Getenv("ZCODE_NODE_BIN")); p != "" {
+		return p
+	}
+	home, _ := os.UserHomeDir()
+	var cands []string
+	for _, pat := range []string{
+		filepath.Join(home, ".nvm", "versions", "node", "v*", "bin", "node"),
+		filepath.Join(home, "opt", "node-v*", "bin", "node"),
+	} {
+		if m, _ := filepath.Glob(pat); len(m) > 0 {
+			cands = append(cands, m...)
+		}
+	}
+	type nodeCand struct {
+		path  string
+		major int
+		minor int
+		patch int
+	}
+	var ok []nodeCand
+	for _, c := range cands {
+		st, err := os.Stat(c)
+		if err != nil || st.IsDir() || st.Mode()&0o111 == 0 {
+			continue
+		}
+		m := nodeVerRe.FindStringSubmatch(c)
+		if m == nil {
+			continue
+		}
+		maj, _ := strconv.Atoi(m[1])
+		min, _ := strconv.Atoi(m[2])
+		pat, _ := strconv.Atoi(m[3])
+		if maj >= 22 {
+			ok = append(ok, nodeCand{c, maj, min, pat})
+		}
+	}
+	sort.Slice(ok, func(i, j int) bool {
+		if ok[i].major != ok[j].major {
+			return ok[i].major > ok[j].major
+		}
+		if ok[i].minor != ok[j].minor {
+			return ok[i].minor > ok[j].minor
+		}
+		return ok[i].patch > ok[j].patch
+	})
+	if len(ok) > 0 {
+		return ok[0].path
+	}
+	return "node"
+}
 
 // workerCacheDir isolates the solver's on-disk CDN cache per parallel
 // worker; "" = the legacy shared directory (minters=1).

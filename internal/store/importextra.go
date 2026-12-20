@@ -70,8 +70,8 @@ func (s *Store) ImportAccounts(rows []map[string]any) (added, skipped int) {
 		plan, _ := r["plan_name"].(string)
 		expires, _ := r["expires_at"].(string)
 		apiKey, _ := r["api_key"].(string)
-		if _, err := s.db.Exec(`INSERT INTO accounts (jwt, label, device_mid, quota_json, plan_name, expires_at, api_key) VALUES (?,?,?,?,?,?,?)`,
-			jwt, label, mid, quota, plan, expires, apiKey); err != nil {
+		if _, err := s.db.Exec(`INSERT INTO accounts (jwt, label, device_mid, quota_json, plan_name, expires_at, api_key, created_at) VALUES (?,?,?,?,?,?,?,?)`,
+			jwt, label, mid, quota, plan, expires, apiKey, time.Now().Unix()); err != nil {
 			skipped++
 			continue
 		}

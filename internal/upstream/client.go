@@ -40,6 +40,9 @@ type Client struct {
 	// ProfileForAccount returns a per-account bound proxy URL (dashboard
 	// proxy profiles / auto per-account binding); nil = fall through to the pool.
 	ProfileForAccount func(accDeviceMid string) *url.URL
+	// TimezoneForAccount returns the account's proxy/registration timezone
+	// (IANA name); empty falls back to config.ClientTimezone.
+	TimezoneForAccount func(accDeviceMid string) string
 	// OnEgressFail reports a line this account should leave (connect failure
 	// or a load/429 verdict). The gateway rebinds that account off it.
 	OnEgressFail func(accDeviceMid string, dead *url.URL)
@@ -226,7 +229,16 @@ func IsLoadVerdict(status int, bodyHead []byte) bool {
 	return false
 }
 
-func billingHeaders(jwt, mid, appVer string) http.Header {
+func (c *Client) timezoneFor(mid string) string {
+	if c.TimezoneForAccount != nil {
+		if tz := strings.TrimSpace(c.TimezoneForAccount(mid)); tz != "" {
+			return tz
+		}
+	}
+	return ""
+}
+
+func billingHeaders(jwt, mid, appVer, timezone string) http.Header {
 	h := http.Header{}
 	h.Set("Authorization", "Bearer "+jwt)
 	h.Set("Accept", "*/*")
@@ -241,7 +253,10 @@ func billingHeaders(jwt, mid, appVer string) http.Header {
 	h.Set("X-Platform", config.ClientPlatform)
 	h.Set("X-Release-Channel", "production")
 	h.Set("X-Client-Language", "en-US")
-	h.Set("X-Client-Timezone", config.ClientTimezone)
+	if strings.TrimSpace(timezone) == "" {
+		timezone = config.ClientTimezone
+	}
+	h.Set("X-Client-Timezone", timezone)
 	h.Set("X-Device-Mid", mid)
 	h.Set("x-request-id", util.GenerateUUID())
 	h.Set("sec-fetch-mode", "cors")
@@ -256,7 +271,7 @@ func (c *Client) Billing(jwt, mid string) (store.Quota, error) {
 	if err != nil {
 		return store.Quota{}, err
 	}
-	req.Header = billingHeaders(jwt, mid, config.BillingClientVersion)
+	req.Header = billingHeaders(jwt, mid, config.BillingClientVersion, c.timezoneFor(mid))
 	resp, err := c.egressDo(mid, req)
 	if err != nil {
 		return store.Quota{}, err
@@ -536,12 +551,12 @@ func (c *Client) PostMessages(ctx context.Context, jwt, deviceMid string, body [
 	loadSwaps := c.Cfg.LoadSwaps
 	tried := map[string]struct{}{}
 	var reuse *url.URL
-	busy := 0             // 3010 admission-limit busy-retries (same egress)
-	raRetries := 0        // plain-429 Retry-After in-place retries
-	deadTries := 0        // 502/5xx in-place retries (Mac: same query/trace, new request-id)
-	wafVerdicts := 0      // 3012 identity verdicts — the only phase-block proof
-	originHits := 0       // HTTP responses received from origin (distinguishes proxy death from load-block)
-	transportFails := 0   // sendChat transport errors
+	busy := 0           // 3010 admission-limit busy-retries (same egress)
+	raRetries := 0      // plain-429 Retry-After in-place retries
+	deadTries := 0      // 502/5xx in-place retries (Mac: same query/trace, new request-id)
+	wafVerdicts := 0    // 3012 identity verdicts — the only phase-block proof
+	originHits := 0     // HTTP responses received from origin (distinguishes proxy death from load-block)
+	transportFails := 0 // sendChat transport errors
 	var lastTransportErr error
 	queryID := util.GenerateUUID()
 	traceID := util.GenerateUUID()
@@ -570,7 +585,7 @@ func (c *Client) PostMessages(ctx context.Context, jwt, deviceMid string, body [
 		if err != nil {
 			return ret(nil, err)
 		}
-		headers := chatRequestHeaders(jwt, config.ClientVersion, deviceMid, queryID, traceID, extra)
+		headers := chatRequestHeaders(jwt, config.ClientVersion, deviceMid, queryID, traceID, c.timezoneFor(deviceMid), extra)
 		log.Printf("[egress] chat via %s (swap %d)", egress, swap)
 		resp, err := sendChat(ctx, proxyURL, target, headers, body, 15*time.Second)
 		if err != nil {

@@ -67,12 +67,12 @@ cp .env.example .env
 ./zcode2api
 ```
 
-Dashboard: http://localhost:3101
+Dashboard: http://localhost:12022
 
 ### 4. Add Accounts
 
 **Option 1: Dashboard Login (Recommended)**
-1. Open http://localhost:3101 → login with your `AUTH_TOKEN`
+1. Open http://localhost:12022 → login with your `AUTH_TOKEN`
 2. Click **Login Z.AI** → authorize via OAuth
 3. JWT auto-added to pool with quota refresh
 
@@ -88,7 +88,7 @@ Dashboard: http://localhost:3101
 
 **OpenAI format:**
 ```bash
-curl -N http://localhost:3101/v1/chat/completions \
+curl -N http://localhost:12022/v1/chat/completions \
   -H "Authorization: Bearer d3vin" \
   -H "Content-Type: application/json" \
   -d '{
@@ -100,7 +100,7 @@ curl -N http://localhost:3101/v1/chat/completions \
 
 **Anthropic format:**
 ```bash
-curl -N http://localhost:3101/v1/messages \
+curl -N http://localhost:12022/v1/messages \
   -H "x-api-key: d3vin" \
   -H "Content-Type: application/json" \
   -d '{
@@ -119,14 +119,14 @@ curl -N http://localhost:3101/v1/messages \
 
 **For OpenAI-compatible clients (Cursor, OpenCode, etc.):**
 ```
-Base URL: http://localhost:3101/v1
+Base URL: http://localhost:12022/v1
 API Key: d3vin  # your AUTH_TOKEN
 Model: GLM-5.3
 ```
 
 **For Anthropic-compatible clients (Claude Code):**
 ```
-Base URL: http://localhost:3101
+Base URL: http://localhost:12022
 API Key: d3vin  # your AUTH_TOKEN
 Model: GLM-5.3
 ```
@@ -171,12 +171,12 @@ Model: GLM-5.3
 
 ```bash
 # one account (jwt may also be email:pass:token; several lines = bulk)
-curl -X POST http://localhost:3101/api/accounts/add \
+curl -X POST http://localhost:12022/api/accounts/add \
   -H "Authorization: Bearer $AUTH_TOKEN" -H "Content-Type: application/json" \
   -d '{"jwt":"<JWT>","label":"me@example.com"}'
 
 # many accounts, per-item results
-curl -X POST http://localhost:3101/api/accounts/add \
+curl -X POST http://localhost:12022/api/accounts/add \
   -H "Authorization: Bearer $AUTH_TOKEN" -H "Content-Type: application/json" \
   -d '{"accounts":[{"jwt":"<JWT1>","label":"a"},{"jwt":"user@x.com:pass:<JWT2>"}]}'
 # -> {"ok":true,"added":2,"skipped":0,"results":[{"index":0,"ok":true,"id":12},...]}
@@ -197,7 +197,7 @@ All settings in `.env` (see `.env.example` for full reference):
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `HOST` | `127.0.0.1` | Server bind address |
-| `PORT` | `3101` | Server port |
+| `PORT` | `12022` | Server port |
 | `AUTH_TOKEN` | `d3vin` | Dashboard & API authentication token |
 | `GATEWAY_KEY` | _(empty)_ | Separate key for `/v1/*` endpoints (defaults to `AUTH_TOKEN`) |
 | `ZCODE_KEYS` | _(empty)_ | JWT file to seed pool at startup (one per line) |
@@ -348,3 +348,47 @@ Provided as-is for educational and interoperability purposes — see [LICENSE](L
 This software is provided **for educational and interoperability purposes only**, "AS IS", without warranty of any kind. The author is not responsible for any misuse or consequences — responsibility lies entirely on the end user. Use in accordance with Z.AI's Terms of Service. Not affiliated with Z.AI or Alibaba Cloud.
 
 > ПО предоставляется исключительно в образовательных и ознакомительных целях, «как есть». Автор не несёт ответственности за использование.
+
+---
+
+## ZCode 4.2.1 parity & bidirectional tool mapping
+
+This build adds an opt-in layer benchmarked against the real **ZCode Desktop 4.2.1** AppImage (`resources/glm/zcode.cjs` + provider config
+revision 53). Defaults stay safe/rollback-friendly; nothing here is required for
+the legacy behavior.
+
+### Flags
+
+| Env | Default | What it does |
+|---|---|---|
+| `OFFICIAL_PROFILE` | `1` | Existing official wire profile |
+| `OFFICIAL_421` | `1` | 4.2.1 parity: `ClientVersion=4.2.1`, MCS Harness wording (providerSiteRules set `supportsMidConversationSystem=true` for z.ai/zcode-plan endpoints), `thinking.type=enabled` + `output_config.effort=max`, `max_tokens=128000` for GLM-5.4/5.3/5.3-Flash/5.2. `0` restores the legacy 4.2.0 profile (non-MCS wording, adaptive thinking, version 4.2.0) |
+| `OFFICIAL_META_CONTEXT` | `0` | Opt-in 4.2.1 `meta_user` `<system-reminder>` block with Environment Info / Model Identity / Current Date (values configurable via `OFFICIAL_META_*`; off by default because proxy-side env values are guesses) |
+| `TOOL_MAP` | `off` | `off` / `names` / `auto` / `full` — bidirectional tool contract mapper |
+| `ZCODE_CLIENT_VERSION` | `4.2.1` | Explicit override for User-Agent `ZCode/<v> ai-sdk/anthropic/3.0.81` and `X-ZCode-App-Version` |
+
+### Tool mapping (`TOOL_MAP`)
+
+* `names` — known client aliases (`read_file`, `shell`, `str_replace_editor`, `list_files`, ...)
+  become official names (`Read`, `Bash`, `Edit`, `Glob`, ...) with the official 4.2.1
+  description; the client `input_schema` and arguments are preserved (response arguments
+  are not translated).
+* `auto` / `full` — full official 4.2.1 `name` + `description` + `input_schema` when the
+  client schema is compatible (official required fields coverable through a small field
+  map such as `path -> file_path`, `max_lines -> limit`). The response (Anthropic JSON/SSE
+  and OpenAI chat completions, streaming and non-streaming, plus `/async/v1/messages`)
+  maps `tool_use.name` and arguments back to the client contract.
+* Tool `tool_choice` and assistant `tool_use` history names are rewritten in the request
+  direction. MCP tools (`mcp__*`), namespaced/custom tools and unknown names are never
+  touched. Incompatible schemas are left untouched (exact official names fall back to
+  names-only); a collision between two client aliases targeting the same official tool
+  leaves the second tool untouched. Malformed tool JSON falls back to the original body.
+* `tool_choice` follows the official 4.2.1 Anthropic conversion: `auto`/`any`/`tool` with
+  optional `disable_parallel_tool_use`; OpenAI `parallel_tool_calls=false` maps to
+  `disable_parallel_tool_use=true`, `none` drops tools.
+
+Risks / unverified: tool schema replacement changes what the model sees, so `full`/`auto`
+should be validated against real clients before enabling globally; `OFFICIAL_META_CONTEXT`
+uses placeholder environment values unless `OFFICIAL_META_*` are set; parity was verified
+statically against the 4.2.1 bundle + Go tests, not against live origin requests (no real
+accounts were used).

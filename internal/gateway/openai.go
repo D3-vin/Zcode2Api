@@ -29,20 +29,21 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.routeAnthropic(w, r, anth, true)
+	s.routeAnthropic(w, r, anth, true, ParseIncludeUsage(raw))
 }
 
 func OpenAIToAnthropic(raw []byte) ([]byte, error) {
 	var req struct {
-		Model            string          `json:"model"`
-		Stream           bool            `json:"stream"`
-		MaxTokens        int             `json:"max_tokens"`
-		MaxCompletionTok int             `json:"max_completion_tokens"`
-		Stop             []string        `json:"stop"`
-		ToolChoice       json.RawMessage `json:"tool_choice"`
-		Messages         []oaMessage     `json:"messages"`
-		Tools            []oaTool        `json:"tools"`
-		Thinking         json.RawMessage `json:"thinking"`
+		Model             string          `json:"model"`
+		Stream            bool            `json:"stream"`
+		MaxTokens         int             `json:"max_tokens"`
+		MaxCompletionTok  int             `json:"max_completion_tokens"`
+		Stop              []string        `json:"stop"`
+		ToolChoice        json.RawMessage `json:"tool_choice"`
+		ParallelToolCalls *bool           `json:"parallel_tool_calls"`
+		Messages          []oaMessage     `json:"messages"`
+		Tools             []oaTool        `json:"tools"`
+		Thinking          json.RawMessage `json:"thinking"`
 	}
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
@@ -94,7 +95,8 @@ func OpenAIToAnthropic(raw []byte) ([]byte, error) {
 				"input_schema": schema,
 			})
 		}
-		// tool_choice: none drops tools entirely; required/named map through
+		// tool_choice: none drops tools entirely; required/named map through.
+		// parallel_tool_calls=false maps to Anthropic's disable_parallel_tool_use.
 		choice := "auto"
 		var tcName string
 		if len(req.ToolChoice) > 0 && string(req.ToolChoice) != "null" {
@@ -119,10 +121,20 @@ func OpenAIToAnthropic(raw []byte) ([]byte, error) {
 		}
 		if len(tools) > 0 {
 			out["tools"] = tools
+			choiceObj := map[string]any{}
 			if choice == "tool" {
-				out["tool_choice"] = map[string]any{"type": "tool", "name": tcName}
-			} else {
-				out["tool_choice"] = map[string]any{"type": choice}
+				choiceObj["type"] = "tool"
+				choiceObj["name"] = tcName
+			} else if choice != "auto" {
+				choiceObj["type"] = choice
+			} else if req.ParallelToolCalls != nil && !*req.ParallelToolCalls {
+				choiceObj["type"] = "auto"
+			}
+			if req.ParallelToolCalls != nil && !*req.ParallelToolCalls {
+				choiceObj["disable_parallel_tool_use"] = true
+			}
+			if len(choiceObj) > 0 {
+				out["tool_choice"] = choiceObj
 			}
 		}
 	}
@@ -366,22 +378,29 @@ func openaiFileBlocks(filename, fileData string) []any {
 	return []any{map[string]any{"type": "text", "text": formatFileText(filename, "", fileData)}}
 }
 
-func (s *Server) writeOpenAIFromOrigin(w http.ResponseWriter, resp *http.Response, head []byte, rest io.ReadCloser, outModel string, stream bool) {
+func (s *Server) writeOpenAIFromOrigin(w http.ResponseWriter, resp *http.Response, head []byte, rest io.ReadCloser, outModel string, stream bool, includeUsage bool) {
+	s.writeOpenAIFromOriginMap(w, resp, head, rest, outModel, stream, includeUsage, nil)
+}
+
+func (s *Server) writeOpenAIFromOriginMap(w http.ResponseWriter, resp *http.Response, head []byte, rest io.ReadCloser, outModel string, stream bool, includeUsage bool, tm *ToolMap) {
 	defer resp.Body.Close()
 	id := "chatcmpl-" + util.GenerateUUID()
 	// rest (the wrapped resp.Body) already starts with head — head feeds
 	// detection only, never the byte stream
 	if !upstream.IsSSE(head) {
 		// non-stream upstream: a complete Anthropic message JSON — convert it
-		writeOpenAIFromJSON(w, resp.StatusCode, rest, id, outModel)
+		writeOpenAIFromJSONMap(w, resp.StatusCode, rest, id, outModel, tm)
 		return
 	}
 	src := rest
 	if !stream {
-		text, tools, err := collectAnthropic(src)
+		text, tools, usage, err := collectAnthropic(src)
 		if err != nil {
 			writeOpenAIError(w, http.StatusBadGateway, err.Error())
 			return
+		}
+		if tm != nil {
+			tm.RewriteOpenAIToolCalls(tools)
 		}
 		msg := map[string]any{"role": "assistant", "content": text}
 		finish := "stop"
@@ -389,8 +408,7 @@ func (s *Server) writeOpenAIFromOrigin(w http.ResponseWriter, resp *http.Respons
 			msg["tool_calls"] = tools
 			finish = "tool_calls"
 		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{
+		out := map[string]any{
 			"id":      id,
 			"object":  "chat.completion",
 			"created": time.Now().Unix(),
@@ -398,14 +416,20 @@ func (s *Server) writeOpenAIFromOrigin(w http.ResponseWriter, resp *http.Respons
 			"choices": []any{map[string]any{
 				"index": 0, "message": msg, "finish_reason": finish,
 			}},
-		})
+		}
+		if um := openAIUsageMap(usage); um != nil {
+			out["usage"] = um
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(out)
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	fl, _ := w.(http.Flusher)
+	state := openAIStreamState{indices: make(map[int]int), tm: tm}
 	err := scanAnthropicSSE(src, func(ev string, data map[string]any) {
-		chunk := anthEventToOA(ev, data, id, outModel)
+		chunk := state.chunk(ev, data, id, outModel)
 		if chunk == nil {
 			return
 		}
@@ -418,6 +442,19 @@ func (s *Server) writeOpenAIFromOrigin(w http.ResponseWriter, resp *http.Respons
 	if err != nil {
 		return
 	}
+	if includeUsage {
+		if um := openAIUsageMap(state.usage); um != nil {
+			usageChunk := map[string]any{
+				"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(),
+				"model": outModel, "choices": []any{}, "usage": um,
+			}
+			b, _ := json.Marshal(usageChunk)
+			fmt.Fprintf(w, "data: %s\n\n", b)
+			if fl != nil {
+				fl.Flush()
+			}
+		}
+	}
 	fmt.Fprintf(w, "data: [DONE]\n\n")
 	if fl != nil {
 		fl.Flush()
@@ -427,48 +464,103 @@ func (s *Server) writeOpenAIFromOrigin(w http.ResponseWriter, resp *http.Respons
 // writeOpenAIFromJSON converts a complete Anthropic message document (the
 // origin's non-stream reply) into an OpenAI chat.completion.
 func writeOpenAIFromJSON(w http.ResponseWriter, status int, body io.Reader, id, outModel string) {
+	writeOpenAIFromJSONMap(w, status, body, id, outModel, nil)
+}
+
+func writeOpenAIFromJSONMap(w http.ResponseWriter, status int, body io.Reader, id, outModel string, tm *ToolMap) {
 	raw, err := io.ReadAll(io.LimitReader(body, 8<<20))
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadGateway, "read origin response: "+err.Error())
 		return
 	}
 	var doc struct {
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
+		StopReason string `json:"stop_reason"`
+		Content    []struct {
+			ID    string          `json:"id"`
+			Name  string          `json:"name"`
+			Input json.RawMessage `json:"input"`
+			Type  string          `json:"type"`
+			Text  string          `json:"text"`
 		} `json:"content"`
+		Usage *struct {
+			InputTokens              int `json:"input_tokens"`
+			OutputTokens             int `json:"output_tokens"`
+			CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+			CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		writeOpenAIError(w, status, string(raw))
 		return
 	}
 	text := strings.Builder{}
+	var tools []any
 	for _, b := range doc.Content {
 		if b.Type == "text" {
 			text.WriteString(b.Text)
+		} else if b.Type == "tool_use" {
+			name := b.Name
+			args := string(b.Input)
+			if args == "" || args == "null" {
+				args = "{}"
+			}
+			if tm != nil {
+				if e := tm.entryByOfficial(b.Name); e != nil {
+					name = e.ClientName
+					if e.Full {
+						args = tm.RewriteArgumentString(b.Name, args)
+					}
+				}
+			}
+			tools = append(tools, map[string]any{"id": b.ID, "type": "function",
+				"function": map[string]any{"name": name, "arguments": args}})
 		}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(map[string]any{
+	message := map[string]any{"role": "assistant", "content": text.String()}
+	if len(tools) > 0 {
+		message["tool_calls"] = tools
+	}
+	out := map[string]any{
 		"id":      id,
 		"object":  "chat.completion",
 		"created": time.Now().Unix(),
 		"model":   outModel,
 		"choices": []any{map[string]any{
-			"index": 0, "message": map[string]any{"role": "assistant", "content": text.String()},
-			"finish_reason": "stop",
+			"index": 0, "message": message,
+			"finish_reason": openAIFinish(doc.StopReason, len(tools) > 0),
 		}},
-	})
+	}
+	if doc.Usage != nil {
+		if um := openAIUsageMap(Usage{
+			In: doc.Usage.InputTokens, Out: doc.Usage.OutputTokens,
+			CacheRead: doc.Usage.CacheReadInputTokens, CacheCreate: doc.Usage.CacheCreationInputTokens,
+		}); um != nil {
+			out["usage"] = um
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(out)
 }
 
-func collectAnthropic(r io.Reader) (string, []any, error) {
+func collectAnthropic(r io.Reader) (string, []any, Usage, error) {
 	var text strings.Builder
 	var tools []any
 	var curTool map[string]any
 	var args strings.Builder
+	var usage Usage
 	err := scanAnthropicSSE(r, func(ev string, data map[string]any) {
 		switch ev {
+		case "message_start":
+			if msg, ok := data["message"].(map[string]any); ok {
+				if um, ok := msg["usage"].(map[string]any); ok {
+					usage = mergeUsage(usage, usageFromMap(um))
+				}
+			}
+		case "message_delta":
+			if um, ok := data["usage"].(map[string]any); ok {
+				usage = mergeUsage(usage, usageFromMap(um))
+			}
 		case "content_block_start":
 			cb, _ := data["content_block"].(map[string]any)
 			if upstream.Str(cb["type"]) == "tool_use" {
@@ -495,7 +587,7 @@ func collectAnthropic(r io.Reader) (string, []any, error) {
 			}
 		}
 	})
-	return text.String(), tools, err
+	return text.String(), tools, usage, err
 }
 
 func scanAnthropicSSE(r io.Reader, fn func(event string, data map[string]any)) error {
@@ -524,7 +616,112 @@ func scanAnthropicSSE(r io.Reader, fn func(event string, data map[string]any)) e
 	return sc.Err()
 }
 
-func anthEventToOA(ev string, data map[string]any, id, model string) map[string]any {
+func usageFromMap(m map[string]any) Usage {
+	if m == nil {
+		return Usage{}
+	}
+	return Usage{
+		In:          upstream.AsInt(m["input_tokens"]),
+		Out:         upstream.AsInt(m["output_tokens"]),
+		CacheRead:   upstream.AsInt(m["cache_read_input_tokens"]),
+		CacheCreate: upstream.AsInt(m["cache_creation_input_tokens"]),
+	}
+}
+
+func mergeUsage(dst, src Usage) Usage {
+	if src.In > 0 {
+		dst.In = src.In
+	}
+	if src.Out > 0 {
+		dst.Out = src.Out
+	}
+	if src.CacheRead > 0 {
+		dst.CacheRead = src.CacheRead
+	}
+	if src.CacheCreate > 0 {
+		dst.CacheCreate = src.CacheCreate
+	}
+	return dst
+}
+
+// openAIUsageMap converts Anthropic token accounting (input_tokens excludes
+// cache reads/creations) into OpenAI prompt/completion token fields.
+func openAIUsageMap(u Usage) map[string]any {
+	if u.In == 0 && u.Out == 0 && u.CacheRead == 0 && u.CacheCreate == 0 {
+		return nil
+	}
+	prompt := u.In + u.CacheRead + u.CacheCreate
+	out := map[string]any{
+		"prompt_tokens":     prompt,
+		"completion_tokens": u.Out,
+		"total_tokens":      prompt + u.Out,
+	}
+	if u.CacheRead > 0 {
+		out["prompt_tokens_details"] = map[string]any{"cached_tokens": u.CacheRead}
+	}
+	return out
+}
+
+func openAIFinish(reason string, hasTools bool) string {
+	if reason == "max_tokens" || reason == "model_context_window_exceeded" {
+		return "length"
+	}
+	if hasTools || reason == "tool_use" {
+		return "tool_calls"
+	}
+	return "stop"
+}
+
+// Anthropic block indices include text and thinking. OpenAI only counts tools.
+type openAIStreamState struct {
+	indices  map[int]int
+	finished bool
+	usage    Usage
+	tm       *ToolMap
+	// full-schema mapping may need to buffer input_json_delta per OpenAI
+	// tool index and emit the field-translated JSON at content_block_stop.
+	toolTransform map[int]bool
+	toolBuf       map[int]*strings.Builder
+	toolOfficial  map[int]string
+}
+
+func (s *openAIStreamState) chunk(ev string, data map[string]any, id, model string) map[string]any {
+	switch ev {
+	case "message_start":
+		if msg, ok := data["message"].(map[string]any); ok {
+			if um, ok := msg["usage"].(map[string]any); ok {
+				s.usage = mergeUsage(s.usage, usageFromMap(um))
+			}
+		}
+	case "message_delta":
+		if um, ok := data["usage"].(map[string]any); ok {
+			s.usage = mergeUsage(s.usage, usageFromMap(um))
+		}
+	}
+	if s.finished {
+		return nil
+	}
+	if ev == "content_block_stop" && s.tm != nil && s.toolTransform != nil {
+		aidx := upstream.AsInt(data["index"])
+		if idx, ok := s.indices[aidx]; ok && s.toolTransform[idx] {
+			raw := ""
+			if b := s.toolBuf[idx]; b != nil {
+				raw = b.String()
+			}
+			official := s.toolOfficial[idx]
+			delete(s.toolTransform, idx)
+			delete(s.toolBuf, idx)
+			delete(s.toolOfficial, idx)
+			args := s.tm.RewriteArgumentString(official, raw)
+			delta := map[string]any{"tool_calls": []any{map[string]any{
+				"index": idx, "function": map[string]any{"arguments": args},
+			}}}
+			return map[string]any{
+				"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(),
+				"model": model, "choices": []any{map[string]any{"index": 0, "delta": delta}},
+			}
+		}
+	}
 	delta := map[string]any{}
 	var finish *string
 	switch ev {
@@ -536,7 +733,18 @@ func anthEventToOA(ev string, data map[string]any, id, model string) map[string]
 		case "thinking_delta":
 			delta["reasoning_content"] = upstream.Str(d["thinking"])
 		case "input_json_delta":
-			idx := upstream.AsInt(data["index"])
+			aidx := upstream.AsInt(data["index"])
+			idx, ok := s.indices[aidx]
+			if !ok {
+				return nil
+			}
+			if s.toolTransform != nil && s.toolTransform[idx] {
+				if s.toolBuf[idx] == nil {
+					s.toolBuf[idx] = &strings.Builder{}
+				}
+				s.toolBuf[idx].WriteString(upstream.Str(d["partial_json"]))
+				return nil
+			}
 			delta["tool_calls"] = []any{map[string]any{
 				"index": idx, "function": map[string]any{"arguments": upstream.Str(d["partial_json"])},
 			}}
@@ -548,23 +756,39 @@ func anthEventToOA(ev string, data map[string]any, id, model string) map[string]
 		if upstream.Str(cb["type"]) != "tool_use" {
 			return nil
 		}
-		idx := upstream.AsInt(data["index"])
+		aidx := upstream.AsInt(data["index"])
+		idx := len(s.indices)
+		s.indices[aidx] = idx
+		rawName := upstream.Str(cb["name"])
+		outName := rawName
+		if s.tm != nil {
+			if e := s.tm.entryByOfficial(rawName); e != nil {
+				outName = e.ClientName
+				if e.Full && e.TransformArgs {
+					if s.toolTransform == nil {
+						s.toolTransform = map[int]bool{}
+						s.toolBuf = map[int]*strings.Builder{}
+						s.toolOfficial = map[int]string{}
+					}
+					s.toolTransform[idx] = true
+					s.toolBuf[idx] = &strings.Builder{}
+					s.toolOfficial[idx] = rawName
+				}
+			}
+		}
 		delta["tool_calls"] = []any{map[string]any{
 			"index": idx, "id": upstream.Str(cb["id"]), "type": "function",
-			"function": map[string]any{"name": upstream.Str(cb["name"]), "arguments": ""},
+			"function": map[string]any{"name": outName, "arguments": ""},
 		}}
-	case "message_delta":
+	case "message_delta", "message_stop":
 		md, _ := data["delta"].(map[string]any)
-		if sr := upstream.Str(md["stop_reason"]); sr != "" {
-			fr := "stop"
-			if sr == "tool_use" {
-				fr = "tool_calls"
-			}
-			finish = &fr
+		sr := upstream.Str(md["stop_reason"])
+		if sr == "" && ev != "message_stop" {
+			return nil
 		}
-	case "message_stop":
-		fr := "stop"
+		fr := openAIFinish(sr, len(s.indices) > 0)
 		finish = &fr
+		s.finished = true
 	default:
 		return nil
 	}
