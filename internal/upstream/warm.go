@@ -75,7 +75,7 @@ func (c *Client) postEvent(ctx context.Context, jwt, element, userID, mid string
 	req.GetBody = func() (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(body)), nil
 	}
-	req.Header = billingHeaders(jwt, mid, config.BillingClientVersion)
+	req.Header = billingHeaders(jwt, mid, config.BillingClientVersion, c.timezoneFor(mid))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.egressDo(mid, req)
 	if err != nil {
@@ -341,7 +341,7 @@ func (c *Client) getJSON(ctx context.Context, method, url, jwt, mid string, body
 			return io.NopCloser(bytes.NewReader(body)), nil
 		}
 	}
-	h := billingHeaders(jwt, mid, config.BillingClientVersion)
+	h := billingHeaders(jwt, mid, config.BillingClientVersion, c.timezoneFor(mid))
 	for k, vs := range extra {
 		for _, v := range vs {
 			h.Set(k, v)

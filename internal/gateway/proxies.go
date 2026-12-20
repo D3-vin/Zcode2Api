@@ -19,12 +19,13 @@ import (
 )
 
 type ProxyProfile struct {
-	ID      int64  `json:"id"`
-	Name    string `json:"name"`
-	URL     string `json:"url"`
-	Mode    string `json:"mode"` // "sticky" | "rotate"
-	Paused  bool   `json:"paused"`
-	BoundTo int64  `json:"bound_to_account"` // account id, 0 = any
+	ID       int64  `json:"id"`
+	Name     string `json:"name"`
+	URL      string `json:"url"`
+	Mode     string `json:"mode"` // "sticky" | "rotate"
+	Paused   bool   `json:"paused"`
+	BoundTo  int64  `json:"bound_to_account"`   // account id, 0 = any
+	Timezone string `json:"timezone,omitempty"` // IANA timezone of the proxy/account
 }
 
 var proxyMu sync.Mutex
@@ -153,6 +154,9 @@ func (s *Server) apiProxySave(w http.ResponseWriter, r *http.Request) {
 	} else {
 		for i := range list {
 			if list[i].ID == p.ID {
+				if p.Timezone == "" {
+					p.Timezone = list[i].Timezone
+				}
 				list[i] = p
 				break
 			}
@@ -390,6 +394,26 @@ func (s *Server) profileForAccountMid(deviceMid string) *url.URL {
 	}
 	log.Printf("[pool] line bound to account mid=%s…: %s", mid, mixLabel(u))
 	return u
+}
+
+// timezoneForAccountMid returns the IANA timezone configured on the account's
+// bound proxy profile (UR imports set it from the registration country).
+func (s *Server) timezoneForAccountMid(deviceMid string) string {
+	if deviceMid == "" {
+		return ""
+	}
+	accs, _ := s.store.Accounts()
+	for _, a := range accs {
+		if a.DeviceMid == deviceMid {
+			for _, p := range s.loadProxyProfiles() {
+				if p.BoundTo == a.ID && !p.Paused && strings.TrimSpace(p.Timezone) != "" {
+					return strings.TrimSpace(p.Timezone)
+				}
+			}
+			break
+		}
+	}
+	return ""
 }
 
 // restoreAccountLines reloads the persisted per-account line bindings

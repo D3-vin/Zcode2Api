@@ -67,12 +67,12 @@ cp .env.example .env
 ./zcode2api
 ```
 
-Дашборд: http://localhost:3101
+Дашборд: http://localhost:12022
 
 ### 4. Добавить аккаунты
 
 **Вариант 1: Вход через дашборд (рекомендуется)**
-1. Откройте http://localhost:3101 → войдите с вашим `AUTH_TOKEN`
+1. Откройте http://localhost:12022 → войдите с вашим `AUTH_TOKEN`
 2. Нажмите **Login Z.AI** → авторизуйтесь через OAuth
 3. JWT автоматически добавится в пул с обновлением квот
 
@@ -88,7 +88,7 @@ cp .env.example .env
 
 **Формат OpenAI:**
 ```bash
-curl -N http://localhost:3101/v1/chat/completions \
+curl -N http://localhost:12022/v1/chat/completions \
   -H "Authorization: Bearer d3vin" \
   -H "Content-Type: application/json" \
   -d '{
@@ -100,7 +100,7 @@ curl -N http://localhost:3101/v1/chat/completions \
 
 **Формат Anthropic:**
 ```bash
-curl -N http://localhost:3101/v1/messages \
+curl -N http://localhost:12022/v1/messages \
   -H "x-api-key: d3vin" \
   -H "Content-Type: application/json" \
   -d '{
@@ -119,14 +119,14 @@ curl -N http://localhost:3101/v1/messages \
 
 **Для OpenAI-совместимых клиентов (Cursor, OpenCode и др.):**
 ```
-Base URL: http://localhost:3101/v1
+Base URL: http://localhost:12022/v1
 API Key: d3vin  # ваш AUTH_TOKEN
 Model: GLM-5.3
 ```
 
 **Для Anthropic-совместимых клиентов (Claude Code):**
 ```
-Base URL: http://localhost:3101
+Base URL: http://localhost:12022
 API Key: d3vin  # ваш AUTH_TOKEN
 Model: GLM-5.3
 ```
@@ -177,7 +177,7 @@ Model: GLM-5.3
 | Переменная | По умолчанию | Описание |
 |------------|--------------|----------|
 | `HOST` | `127.0.0.1` | Адрес привязки сервера |
-| `PORT` | `3101` | Порт сервера |
+| `PORT` | `12022` | Порт сервера |
 | `AUTH_TOKEN` | `d3vin` | Токен авторизации дашборда и API |
 | `GATEWAY_KEY` | _(пусто)_ | Отдельный ключ для `/v1/*` эндпоинтов (по умолчанию `AUTH_TOKEN`) |
 | `ZCODE_KEYS` | _(пусто)_ | Файл JWT для заполнения пула при старте (по одному на строку) |
@@ -328,3 +328,37 @@ go build -ldflags "-X main.AppVersion=1.0.1" -o zcode2api ./cmd/zcode2api
 ПО предоставляется **исключительно в образовательных и ознакомительных целях и для целей совместимости**, «как есть» (AS IS), без каких-либо гарантий. Автор не несёт ответственности за любое использование и последствия — вся ответственность лежит на конечном пользователе. Используйте в соответствии с условиями сервиса Z.AI. Не аффилировано с Z.AI и Alibaba Cloud.
 
 > This software is provided for educational and interoperability purposes only, "AS IS". The author is not responsible for any misuse.
+
+---
+
+## ZCode 4.2.1 parity & подмена тулзов
+
+В сборку добавлен опциональный слой под официальный **ZCode Desktop 4.2.1**.
+Всё управляется через `.env` (после изменения — перезапуск сервиса).
+
+### Флаги
+
+| Env | По умолчанию | Что делает |
+|---|---|---|
+| `OFFICIAL_PROFILE` | `1` | Официальный wire-профиль: system-блоки, meta-reminder, thinking/cache_control |
+| `OFFICIAL_421` | `1` | Parity 4.2.1: MCS harness, `thinking.type=enabled` + `output_config.effort=max`, `max_tokens=128000` для GLM-5.4/5.3/5.3-Flash/5.2, версия 4.2.1. `0` — откат к 4.2.0 |
+| `OFFICIAL_META_CONTEXT` | `0` | Добавляет meta_user `<system-reminder>` с Environment/Model/Date |
+| `TOOL_MAP` | `off` | Подмена тулзов: `off` / `names` / `auto` / `full` |
+| `ZCODE_CLIENT_VERSION` | `4.2.1` | Явный override версии в заголовках |
+
+### Включение/выключение подмены тулзов
+
+В `.env` задай `TOOL_MAP` и перезапусти `zcode2api`:
+
+- `TOOL_MAP=off` — полностью выключена, клиентские тулзы уходят как есть (безопасный дефолт);
+- `TOOL_MAP=names` — известные алиасы (`read_file`, `shell`, `str_replace_editor`, `list_files`, ...) переименовываются в официальные (`Read`, `Bash`, `Edit`, `Glob`, ...), описание — официальное 4.2.1; `input_schema` и аргументы клиента не меняются;
+- `TOOL_MAP=auto` — полная официальная схема 4.2.1, если она совместима с клиентской, плюс обратный маппинг `tool_use.name`/аргументов в Anthropic JSON/SSE, OpenAI streaming/non-streaming и `/async/v1/messages`;
+- `TOOL_MAP=full` — то же, что `auto`.
+
+MCP (`mcp__*`), namespaced и кастомные тулзы не трогаются; несовместимые схемы остаются как есть; при коллизии алиасов второй тул не маппится; битый JSON — безопасный fallback.
+
+Пример включения:
+
+```env
+TOOL_MAP=names
+```

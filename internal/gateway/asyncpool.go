@@ -78,9 +78,13 @@ func (s *Server) runAsync(ctx context.Context, w http.ResponseWriter, fl http.Fl
 		again := false
 		out := func() string {
 			defer s.releaseAccount(acc.ID)
-			payload := s.normalizeBody(body, model, acc.JWT, acc.DeviceMid)
+			payload, tm := s.normalizeBodyWithToolMap(body, model, acc.JWT, acc.DeviceMid)
 			if attempt == 0 {
 				dumpChatBodies(s.chatDumpPath(), nil, body, payload, maskJWT(acc.JWT))
+			}
+			var rewriter *anthEventRewriter
+			if tm != nil && tm.HasMappings() {
+				rewriter = newAnthEventRewriter(tm)
 			}
 			resp, err := s.up.PostMessages(ctx, acc.JWT, acc.DeviceMid, payload, nil)
 			if err != nil {
@@ -135,10 +139,17 @@ func (s *Server) runAsync(ctx context.Context, w http.ResponseWriter, fl http.Fl
 				}
 				trimmed := strings.TrimSpace(line)
 				if strings.HasPrefix(trimmed, "data:") {
-					payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
-					if payload != "" {
-						writeSSE(w, fl, "chunk", json.RawMessage(payload))
-						sent++
+					chunkPayload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
+					if chunkPayload != "" {
+						if rewriter != nil {
+							for _, out := range rewriteAsyncChunkPayload(rewriter, chunkPayload) {
+								writeSSE(w, fl, "chunk", json.RawMessage(out))
+								sent++
+							}
+						} else {
+							writeSSE(w, fl, "chunk", json.RawMessage(chunkPayload))
+							sent++
+						}
 					}
 				}
 			}
